@@ -763,7 +763,7 @@ impl NativeTools {
             context
                 .deadline
                 .saturating_duration_since(Instant::now())
-                .min(std::time::Duration::from_secs(5)),
+                .min(std::time::Duration::from_secs(15)),
             &context.cancellation,
         )
         .map_err(|_| NativeToolError::InvalidInput("Workspace location query could not start."))?;

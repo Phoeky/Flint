@@ -78,7 +78,7 @@ fn until(
     cursor: &mut SessionCursor,
     found: impl FnMut(Payload) -> bool,
 ) -> Test {
-    until_pages(client, cursor, 8, found)
+    until_pages(client, cursor, 24, found)
 }
 
 fn until_pages(
