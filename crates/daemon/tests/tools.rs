@@ -27,7 +27,9 @@ fn checks() -> Vec<SandboxCheck> {
         std::env::var("ComSpec").expect("Windows shell"),
         vec!["/D".into(), "/C".into(), "exit /B 0".into()],
     );
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let check = CheckCommand::new("check", "/usr/bin/true", vec![]);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     let check = CheckCommand::new("check", "/bin/true", vec![]);
     vec![SandboxCheck::new(check, OperationClass::ReadOnly).approve_external_program_once()]
 }

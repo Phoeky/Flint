@@ -18,7 +18,7 @@ fn interrupt_write(work: &Path, store: &Path) -> TestResult<Connection> {
          BEGIN SELECT RAISE(ABORT,'injected completion failure'); END;",
     )?;
     let ctx = context(AgentMode::SandboxAuto, false, None, 120);
-    let result = writer.write_file(&ctx, &file, b"after\r\n");
+    let result = writer.write_file(&ctx, Path::new("记录.txt"), b"after\r\n");
     assert!(result.is_err_and(|err| err.to_string().contains("injected completion failure")));
     db.execute_batch("DROP TRIGGER interrupt")?;
     assert_eq!(fs::read(file)?, b"after\r\n");
@@ -46,7 +46,7 @@ fn stale_second_patch_hunk_leaves_bytes_and_audit_untouched() -> TestResult {
     let db = Connection::open(store.path().join("history.sqlite3"))?;
     let patch = "@@ -1 +1,2 @@\n-头\n+首\n+插入\n@@ -4,2 +5,2 @@\n 三\n-四\n+肆";
     let error = native
-        .apply_patch(&ctx, &file, patch)
+        .apply_patch(&ctx, Path::new("记录.txt"), patch)
         .expect_err("trailing space differs");
     let message = error.to_string();
     for detail in [
@@ -63,7 +63,11 @@ fn stale_second_patch_hunk_leaves_bytes_and_audit_untouched() -> TestResult {
     let NativeToolResult::Completed {
         snapshot_id: Some(id),
         ..
-    } = native.apply_patch(&ctx, &file, &patch.replace("-四\n", "-四 \n"))?
+    } = native.apply_patch(
+        &ctx,
+        Path::new("记录.txt"),
+        &patch.replace("-四\n", "-四 \n"),
+    )?
     else {
         return Err("missing patch snapshot".into());
     };
@@ -98,7 +102,7 @@ fn patch_snapshot_failure_blocks_the_entire_edit() -> TestResult {
     let ctx = context(AgentMode::SandboxAuto, false, None, 100);
     let patch = "@@ -1 +1 @@\n-第一行\n+首行\n@@ -3 +3 @@\n-末行\n+尾行";
     let error = native
-        .apply_patch(&ctx, &file, patch)
+        .apply_patch(&ctx, Path::new("原稿.txt"), patch)
         .expect_err("snapshot required");
     assert!(error.to_string().contains("snapshot unavailable"));
     assert_eq!(fs::read(&file)?, original.as_bytes());
@@ -168,7 +172,8 @@ fn unconfirmed_write_does_not_consume_an_existing_delete_grant() -> TestResult {
     let mut native = tools(work.path(), store.path())?;
     let mut ctx = context(AgentMode::SandboxAuto, false, None, 100);
     ctx.call_id = "approved-delete";
-    let NativeToolResult::AwaitingApproval { request, .. } = native.delete_file(&ctx, &file)?
+    let NativeToolResult::AwaitingApproval { request, .. } =
+        native.delete_file(&ctx, Path::new("独立.txt"))?
     else {
         return Err("expected approval".into());
     };
@@ -183,7 +188,7 @@ fn unconfirmed_write_does_not_consume_an_existing_delete_grant() -> TestResult {
     ctx.approval_request_id = Some(id);
     ctx.now_ms = 130;
     assert!(matches!(
-        native.delete_file(&ctx, &file),
+        native.delete_file(&ctx, Path::new("独立.txt")),
         Err(NativeToolError::ReconciliationRequired)
     ));
     assert_eq!(fs::read(file)?, b"keep");
@@ -247,15 +252,19 @@ fn unavailable_journal_fails_closed_before_snapshot_or_approval() -> TestResult 
     db.execute_batch("ALTER TABLE native_effects RENAME TO unavailable")?;
     let ctx = context(AgentMode::SandboxAuto, false, None, 100);
     for result in [
-        native.write_file(&ctx, &file, b"unexpected"),
-        native.apply_patch(&ctx, &file, "@@ -1,1 +1,1 @@\n-keep\n+unexpected"),
-        native.delete_file(&ctx, &file),
+        native.write_file(&ctx, Path::new("original"), b"unexpected"),
+        native.apply_patch(
+            &ctx,
+            Path::new("original"),
+            "@@ -1,1 +1,1 @@\n-keep\n+unexpected",
+        ),
+        native.delete_file(&ctx, Path::new("original")),
     ] {
         assert!(matches!(result, Err(NativeToolError::History(_))));
     }
     ctx.cancellation.cancel();
     assert!(matches!(
-        native.delete_file(&ctx, &file),
+        native.delete_file(&ctx, Path::new("original")),
         Err(NativeToolError::Cancelled)
     ));
     db.execute_batch("ALTER TABLE unavailable RENAME TO native_effects")?;
