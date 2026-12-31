@@ -103,7 +103,7 @@ fn workflow(
     cursor: &mut SessionCursor,
     mut found: impl FnMut(Payload) -> bool,
 ) -> Test {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
     until_pages(client, cursor, 128, |event| {
         assert!(
             std::time::Instant::now() < deadline,

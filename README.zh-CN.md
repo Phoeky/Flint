@@ -1,21 +1,19 @@
 <div align="center">
 
-<img src="apps/desktop/windows/runner/resources/app_icon.svg" alt="Flint" width="104" height="104" />
+<img src="apps/desktop/windows/runner/resources/app_icon.svg" alt="Flint" width="96" height="96" />
 
 # Flint
 
-**本地优先、原生渲染的双引擎 AI 编程工作台**
-
-*常驻 Rust Daemon &middot; Hardware-Skia Flutter Desktop &middot; 同源薄 CLI*
+**本地 AI 编程工作台（Rust Daemon + Flutter 桌面端 + CLI）**
 
 [English](README.md) &nbsp;|&nbsp; **简体中文**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-141414.svg?style=flat-square)](LICENSE)
-[![Release: v0.1.0-alpha](https://img.shields.io/badge/Release-v0.1.0--alpha-141414.svg?style=flat-square)](https://github.com/basic409/Flint/releases)
-[![Windows x64](https://img.shields.io/badge/Desktop-Windows%20x64-141414.svg?style=flat-square)](#快速开始)
-[![Linux & macOS CLI](https://img.shields.io/badge/Daemon%20%26%20CLI-Win%20%7C%20Linux%20%7C%20macOS-141414.svg?style=flat-square)](#快速开始)
+[![License: MIT](https://img.shields.io/badge/License-MIT-18181B.svg?style=flat-square)](LICENSE)
+[![Version: v0.1.0-alpha](https://img.shields.io/badge/Version-v0.1.0--alpha-18181B.svg?style=flat-square)](https://github.com/basic409/Flint/releases)
+[![Desktop: Windows x64](https://img.shields.io/badge/Desktop-Windows%20x64-18181B.svg?style=flat-square)](#快速开始)
+[![CLI: Win / Linux / macOS](https://img.shields.io/badge/CLI-Win%20%7C%20Linux%20%7C%20macOS-18181B.svg?style=flat-square)](#快速开始)
 
-[架构概览](docs/zh-CN/ARCHITECTURE.md) &nbsp;&middot;&nbsp;
+[架构说明](docs/zh-CN/ARCHITECTURE.md) &nbsp;&middot;&nbsp;
 [BYOK 协议与计量](docs/zh-CN/PROTOCOLS.md) &nbsp;&middot;&nbsp;
 [CLI 手册](docs/zh-CN/CLI.md) &nbsp;&middot;&nbsp;
 [安全策略](SECURITY.md) &nbsp;&middot;&nbsp;
@@ -25,20 +23,17 @@
 
 ---
 
-**Flint** 是一款本地优先的 AI 编程工作台，致力于兼顾原生桌面端的流畅手感与后端强制执行的安全边界。
-
-所有会话存储、三级权限校验、写前快照、Git Worktree 隔离、模型路由与工具执行均运行在轻量常驻的 **Rust Daemon**（`flint-daemon`）中；**Flutter Desktop** 客户端（硬件 Skia 渲染，无 Electron / Chromium 开销）与 **`flint` CLI** 通过受限本地 IPC 共享同一后台服务。
+**Flint** 是一款本地运行的 AI 编程工作台。会话存储、权限校验、文件快照、Git Worktree 管理、模型路由与工具调用均在独立的 **Rust Daemon**（`flint-daemon`）中执行，**Flutter 桌面端**与 **`flint` CLI** 通过本地 IPC 共享同一个后台服务。
 
 ---
 
-## 核心特性
+## 功能概览
 
-- **后端强制安全边界** — 三级权限守卫（L1 只读勘察、L2 写前快照与按轮 `/undo`、L3 单次人工审批）、Git Worktree 自动隔离与确定性验证钩子全部在 Rust 后端强制执行。
-- **受控审批与自主执行** — 在输入框即可一键切换 **受控审批**（敏感操作逐次确认）与 **自主执行**（工作区内自动运行，同时保留写前快照、委派范围与越界拦截）。
-- **原生支持四大 BYOK 协议** — 开箱即用 **OpenAI Chat Completions**、**OpenAI Responses**、**Anthropic Messages** 与 **Google Gemini**，支持图片附件与 `Ctrl+V` 截图粘贴、5 档思考强度与流式韧性恢复。
-- **单模型与双模型编排** — 既可单模型直连，也可按会话持久化启用「主力规划 + 执行模型」协作，配套双模型上下文水位计量与清晰的分段交接视图。
-- **原生桌面质感** — 极简无阴影黑白亮暗双主题（0ms 瞬切）、可折叠计划进度卡、AI 选项交互弹窗、不换行横向滚动 Diff 审查与系统托盘常驻。
-- **一体化本地工具链** — 内置代码读取/编辑/Git 交付工具、审批受控的 **MCP（`stdio` 与回环 `SSE`）**、外部只读 CLI 托管，以及共享实时 Daemon 的 `flint` CLI。
+- **权限与回滚** — 后端按三级权限校验操作（只读勘察、写前快照与按轮 `/undo`、敏感操作单次审批）；Git 仓库默认在独立 Worktree 中修改代码，不覆盖主目录未提交改动。
+- **受控审批与自主执行** — 支持在输入框切换「受控审批」与「自主执行」（工作区内减少重复确认，同时保留写前快照、委派路径范围与越界拦截）。
+- **多协议 BYOK** — 支持接入自定义端点与密钥，覆盖 **OpenAI Chat Completions**、**OpenAI Responses**、**Anthropic Messages** 与 **Google Gemini**，支持思考强度配置、图片附件与十进制用量统计。
+- **单模型与双模型编排** — 支持单模型直接对话与改码，也支持按会话启用「规划 + 执行」双模型协作，分别记录上下文水位与交接过程。
+- **桌面端与 CLI 共用后端** — Windows x64 桌面端与跨平台 `flint` CLI 连接同一本地服务，共享会话历史、工作区工具、MCP 服务（`stdio` / 回环 `SSE`）与审批队列。
 
 ---
 
@@ -47,31 +42,50 @@
 ```mermaid
 flowchart TB
   subgraph Clients["客户端"]
-    UI["Flutter Desktop (Hardware Skia)"]
-    CLI["flint CLI"]
+    direction LR
+    UI["<b>Flutter 桌面端</b><br/>Windows x64 · Skia"]
+    CLI["<b>flint CLI</b><br/>Win · Linux · macOS"]
   end
 
-  UI <-->|"本地受限 IPC"| Daemon["flint-daemon (Tokio · 调度 · 恢复)"]
-  CLI <-->|"本地受限 IPC"| Daemon
+  Daemon["<b>flint-daemon</b><br/>会话 · 调度 · 恢复"]
 
-  Daemon <--> Storage["flint-storage (SQLite WAL · FTS5 · BLAKE3 Blob)"]
-  Daemon <--> Creds["系统密钥库 (DPAPI / Keychain / Secret Service)"]
-  Daemon --> Core["flint-core (BYOK · 工具 · MCP · 权限 · Stop Hook)"]
-  Daemon --> Host["flint-cli-host (ConPTY / POSIX PTY)"]
-  Core --> Repo["工作区 / 隔离 Git Worktree"]
+  subgraph CoreLayer["后端模块"]
+    direction LR
+    Storage["<b>flint-storage</b><br/>SQLite WAL · FTS5 · Blob"]
+    Creds["<b>系统密钥库</b><br/>DPAPI · Keychain · Secret Service"]
+    Core["<b>flint-core</b><br/>BYOK · 工具 · MCP · 权限"]
+    Host["<b>flint-cli-host</b><br/>ConPTY · POSIX PTY"]
+  end
+
+  Repo["<b>工作区 / Git Worktree</b><br/>快照 · Diff · /undo"]
+
+  UI <-->|"本地 IPC"| Daemon
+  CLI <-->|"本地 IPC"| Daemon
+  Daemon <--> Storage
+  Daemon <--> Creds
+  Daemon --> Core
+  Daemon --> Host
+  Core --> Repo
+
+  classDef surface fill:#F4F4F5,stroke:#D4D4D8,stroke-width:1px,color:#18181B,rx:8,ry:8;
+  classDef primary fill:#18181B,stroke:#3F3F46,stroke-width:1.2px,color:#FAFAFA,rx:8,ry:8;
+  class UI,CLI,Storage,Creds,Core,Host,Repo surface;
+  class Daemon primary;
+  style Clients fill:transparent,stroke:#A1A1AA,stroke-width:1px,stroke-dasharray:4 4;
+  style CoreLayer fill:transparent,stroke:#A1A1AA,stroke-width:1px,stroke-dasharray:4 4;
 ```
 
 | 模块 | 职责 |
 | --- | --- |
-| [`crates/protocol`](crates/protocol) | 线协议定义与确定性 Dart 绑定生成 |
-| [`crates/storage`](crates/storage) | SQLite WAL 账本、FTS5 全文检索、BLAKE3 外置大对象与文件快照 |
-| [`crates/core`](crates/core) | 四大 BYOK 适配器、计费、原生工具、MCP 客户端、三级权限与 Stop Hook |
-| [`crates/cli-host`](crates/cli-host) | 有界 ConPTY / POSIX PTY 进程托管 |
-| [`crates/daemon`](crates/daemon) | 常驻后台服务、会话生命周期、Git Worktree 管理、系统密钥库与本地 IPC |
-| [`crates/cli`](crates/cli) | 与桌面端共享本地 Daemon 的薄 `flint` CLI |
-| [`apps/desktop`](apps/desktop) | 原生 Flutter Desktop 工作台与 Win32 托盘外壳 |
+| [`crates/protocol`](crates/protocol) | IPC 线协议与 Dart 绑定生成 |
+| [`crates/storage`](crates/storage) | SQLite WAL 账本、FTS5 检索、BLAKE3 大对象外置与文件快照 |
+| [`crates/core`](crates/core) | BYOK 协议适配、十进制计量、工作区工具、MCP 客户端、权限判定与 Stop Hook |
+| [`crates/cli-host`](crates/cli-host) | ConPTY / POSIX PTY 进程托管与有界环形输出缓冲 |
+| [`crates/daemon`](crates/daemon) | 常驻服务、会话调度、Git Worktree 管理、系统密钥库与本地 IPC |
+| [`crates/cli`](crates/cli) | 连接本地 Daemon 的薄 `flint` CLI |
+| [`apps/desktop`](apps/desktop) | Flutter 桌面客户端与 Win32 托盘外壳 |
 
-完整边界说明请参阅 [架构概览](docs/zh-CN/ARCHITECTURE.md)。
+详见 [架构说明](docs/zh-CN/ARCHITECTURE.md)。
 
 ---
 
@@ -79,12 +93,12 @@ flowchart TB
 
 ### Windows x64（桌面端 + Daemon + CLI）
 
-1. 前往 [Releases](https://github.com/basic409/Flint/releases) 下载 **`Flint-v0.1.0-alpha-windows-x64-setup.exe`**（免管理员权限安装器）或 **`Flint-v0.1.0-alpha-windows-x64.zip`**（免安装便携包）。
-2. 启动 **Flint**，桌面端会自动拉起并连接同目录的 `flint-daemon.exe`。
-3. 打开 **设置（`Ctrl+,`）** 配置厂商端点与 API Key（通过 Windows DPAPI 加密保存），拉取并启用模型。
-4. 在左侧栏添加任意本地项目目录，即可体验代码勘察、变更审查与按轮 `/undo`。
+1. 前往 [Releases](https://github.com/basic409/Flint/releases) 下载 **`Flint-v0.1.0-alpha-windows-x64-setup.exe`**（用户级安装器）或 **`Flint-v0.1.0-alpha-windows-x64.zip`**（便携包）。
+2. 启动 **Flint**，桌面端会自动启动并连接同目录的 `flint-daemon.exe`。
+3. 打开 **设置（`Ctrl+,`）** 配置厂商端点与 API Key（通过 Windows DPAPI 存储），拉取并启用模型。
+4. 在左侧栏添加本地项目目录，即可使用工作区工具、Diff 审查与按轮 `/undo`。
 
-### Linux x86_64 与 macOS arm64（无头 Daemon + CLI）
+### Linux x86_64 与 macOS arm64（Daemon + CLI）
 
 ```bash
 tar -xzf Flint-v0.1.0-alpha-linux-x86_64-cli.tar.gz   # 或 macos-arm64-cli.tar.gz
@@ -100,18 +114,18 @@ flint status
 
 ### 环境要求
 
-- **Rust**：通过 [rustup](https://rustup.rs/) 安装 [`rust-toolchain.toml`](rust-toolchain.toml) 锁定的工具链。
+- **Rust**：通过 [rustup](https://rustup.rs/) 安装 [`rust-toolchain.toml`](rust-toolchain.toml) 指定的工具链。
 - **Git**：确保 `git` 在 `PATH` 中可用。
 - **Windows 桌面端**（Windows x64）：Visual Studio 2022（*使用 C++ 的桌面开发*、CMake、Windows 11 SDK）与 Flutter `3.50.x`（启用 `flutter config --enable-windows-desktop`）。
 
 ```powershell
-# 1. 校验并构建 Rust 工作区（Daemon + CLI）
+# 1. 构建并测试 Rust 工作区（Daemon + CLI）
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --release --locked -p flint-daemon -p flint-cli
 
-# 2. 校验并构建 Flutter Desktop 客户端（Windows x64）
+# 2. 构建并测试 Flutter 桌面客户端（Windows x64）
 cd apps/desktop
 flutter pub get --enforce-lockfile
 dart format --output=none --set-exit-if-changed lib test
@@ -119,7 +133,7 @@ flutter analyze
 flutter test
 flutter build windows --release
 
-# 3. 打包便携发行版（可选）
+# 3. 打包 Windows 便携包（可选）
 cd ..\..
 pwsh -NoProfile -File scripts/package-release.ps1 -Version 0.1.0-alpha -SkipBuild
 ```
@@ -140,27 +154,27 @@ bash scripts/package-unix.sh --version 0.1.0-alpha
 | 快捷键 | 功能 |
 | --- | --- |
 | `Ctrl + N` | 新建会话 |
-| `Ctrl + K` | 全局检索与快捷命令面板 |
-| `Ctrl + B` | 展开 / 收起左侧边栏 |
+| `Ctrl + K` | 搜索与命令面板 |
+| `Ctrl + B` | 展开 / 收起左侧栏 |
 | `Ctrl + Alt + B` | 展开 / 收起右侧检查器 |
 | `Ctrl + ,` | 打开设置 |
 | `Ctrl + 1 .. 9` | 切换至最近会话 |
-| `Ctrl + V` | 粘贴文本或截图附件 |
+| `Ctrl + V` | 粘贴文本或截图 |
 | `/` | 唤出 Slash 提示词模板 |
-| `Enter` / `Shift + Enter` | 发送消息 / 换行 |
-| `Esc` | 关闭弹层、选项弹窗或设置页 |
+| `Enter` / `Shift + Enter` | 发送 / 换行 |
+| `Esc` | 关闭当前弹层或设置页 |
 
 </details>
 
 <details>
-<summary><strong><code>flint</code> CLI 常用示例</strong></summary>
+<summary><strong>CLI 常用示例</strong></summary>
 
 ```bash
 flint status
 flint add-workspace /path/to/project
 flint new 1
 echo "梳理模块边界" | flint send chat-1 --text
-echo "重构解析器" | flint send chat-1 --planner --full-auto --text
+echo "修复单测失败" | flint send chat-1 --planner --full-auto --text
 flint changes chat-1
 flint undo chat-1 <TURN_ID> --confirm
 flint export chat-1 --format markdown
@@ -174,13 +188,13 @@ flint export chat-1 --format markdown
 
 ## 安全与贡献
 
-- **安全边界**：信任边界、系统密钥隔离与漏洞披露流程见 [SECURITY.md](SECURITY.md)。
-- **参与贡献**：开发规范与 PR 指南见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **安全边界**：信任边界、系统密钥存储与漏洞反馈流程见 [SECURITY.md](SECURITY.md)。
+- **参与贡献**：开发环境与提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ---
 
 <div align="center">
 
-基于 [MIT License](LICENSE) 开源发布。
+基于 [MIT License](LICENSE) 开源
 
 </div>

@@ -52,7 +52,12 @@ jobs:
         run: flutter pub get --enforce-lockfile
 
       - name: Rust workspace and Dart round trips
-        run: cargo test --workspace --locked
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace --locked --exclude flint-daemon
+          # Serialize daemon integration tests on 4-vCPU Windows runners to avoid
+          # concurrent SQLite synchronous=FULL fsync stalls and cold PowerShell timeouts.
+          cargo test --locked -p flint-daemon -- --test-threads=1
 
       - name: Check generated Dart bindings
         run: |
