@@ -1,0 +1,427 @@
+use crate::sse::{SseDecoder, SseError, SseFrame};
+use flint_protocol::{Confidence, ModelRole, Usage};
+use serde_json::Value;
+use thiserror::Error;
+mod streams;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderFormat {
+    OpenAiCompatible,
+    Anthropic,
+    OpenAiResponses,
+    Gemini,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamMetadata {
+    pub request_id: String,
+    pub provider: String,
+    pub model: String,
+    pub role: ModelRole,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProviderEvent {
+    ToolRound(crate::ToolRound),
+    TextDelta(String),
+    ThinkingDelta(String),
+    Usage(Box<Usage>),
+    Finished {
+        reason: Option<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+        retryable: bool,
+    },
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ByokError {
+    #[error(transparent)]
+    Sse(#[from] SseError),
+    #[error("provider returned invalid JSON: {0}")]
+    Json(String),
+    #[error("provider returned an invalid field: {0}")]
+    InvalidField(String),
+    #[error("provider stream ended before its terminal event")]
+    Incomplete,
+    #[error("stream cancelled")]
+    Cancelled,
+    #[error("turn budget exceeded")]
+    BudgetExceeded,
+    #[error("HTTP request transport failed")]
+    Transport,
+    #[error("provider request timed out")]
+    TimedOut,
+    #[error("provider returned HTTP status {status}")]
+    HttpStatus { status: u16, retryable: bool },
+    #[error("provider returned error {code}")]
+    ProviderError { code: String, retryable: bool },
+    #[error("provider emitted too many events in one network chunk")]
+    EventBurst,
+}
+
+#[derive(Default)]
+struct UsageState {
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    reasoning_tokens: Option<u32>,
+    cache_read_tokens: Option<u32>,
+    cache_write_tokens: Option<u32>,
+    uncached_tokens: Option<u32>,
+}
+
+impl UsageState {
+    fn snapshot(&self, metadata: &StreamMetadata) -> Usage {
+        Usage {
+            request_id: metadata.request_id.clone(),
+            provider: metadata.provider.clone(),
+            model: metadata.model.clone(),
+            role: metadata.role.clone(),
+            confidence: Confidence::Reported,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            uncached_tokens: self.uncached_tokens,
+            context_used: self.input_tokens,
+            context_limit: None,
+            cost: None,
+        }
+    }
+
+    fn recompute_uncached(&mut self) -> Result<(), ByokError> {
+        if let (Some(input), Some(cached)) = (self.input_tokens, self.cache_read_tokens) {
+            self.uncached_tokens = Some(input.checked_sub(cached).ok_or_else(|| {
+                ByokError::InvalidField("cache read tokens exceed input tokens".into())
+            })?);
+        }
+        Ok(())
+    }
+
+    fn recompute_anthropic_input(&mut self) -> Result<(), ByokError> {
+        if let (Some(uncached), Some(cache_read), Some(cache_write)) = (
+            self.uncached_tokens,
+            self.cache_read_tokens,
+            self.cache_write_tokens,
+        ) {
+            self.input_tokens = Some(
+                uncached
+                    .checked_add(cache_read)
+                    .and_then(|value| value.checked_add(cache_write))
+                    .ok_or_else(|| ByokError::InvalidField("normalized input tokens".into()))?,
+            );
+        }
+        Ok(())
+    }
+}
+
+pub struct ByokSseDecoder {
+    framing: SseDecoder,
+    format: ProviderFormat,
+    metadata: StreamMetadata,
+    usage: UsageState,
+    gemini_candidates: Option<u32>,
+    calls: crate::conversation::Fragments,
+    finish_reason: Option<String>,
+    cancelled: bool,
+    terminal: bool,
+}
+
+impl ByokSseDecoder {
+    pub fn new(format: ProviderFormat, metadata: StreamMetadata) -> Self {
+        Self {
+            framing: SseDecoder::new(8 * 1024 * 1024),
+            format,
+            metadata,
+            usage: UsageState::default(),
+            gemini_candidates: None,
+            calls: Default::default(),
+            finish_reason: None,
+            cancelled: false,
+            terminal: false,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<ProviderEvent>, ByokError> {
+        self.ensure_active()?;
+        if self.terminal {
+            return Ok(Vec::new());
+        }
+        let frames = self.framing.push(chunk)?;
+        self.decode_frames(frames)
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<ProviderEvent>, ByokError> {
+        self.ensure_active()?;
+        if self.terminal {
+            return Ok(Vec::new());
+        }
+        let frames = self.framing.finish()?;
+        let events = self.decode_frames(frames)?;
+        if !self.terminal {
+            return Err(ByokError::Incomplete);
+        }
+        Ok(events)
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+
+    fn ensure_active(&self) -> Result<(), ByokError> {
+        if self.cancelled {
+            Err(ByokError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn decode_frames(&mut self, frames: Vec<SseFrame>) -> Result<Vec<ProviderEvent>, ByokError> {
+        let mut events = Vec::new();
+        for frame in frames {
+            events.extend(self.decode_frame(frame)?);
+            if matches!(
+                events.last(),
+                Some(ProviderEvent::Finished { .. } | ProviderEvent::Error { .. })
+            ) {
+                self.terminal = true;
+                break;
+            }
+        }
+        Ok(events)
+    }
+
+    fn terminal_events(&mut self) -> Result<Vec<ProviderEvent>, ByokError> {
+        let mut events = Vec::new();
+        let reason = self.finish_reason.take();
+        if let Some(round) = self.calls.finish(self.format, reason.as_deref())? {
+            events.push(ProviderEvent::ToolRound(round));
+        }
+        events.push(ProviderEvent::Finished { reason });
+        Ok(events)
+    }
+
+    fn decode_frame(&mut self, frame: SseFrame) -> Result<Vec<ProviderEvent>, ByokError> {
+        if self.format == ProviderFormat::OpenAiCompatible && frame.data.trim() == "[DONE]" {
+            return self.terminal_events();
+        }
+        if frame.data.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let value: Value = serde_json::from_str(&frame.data)
+            .map_err(|error| ByokError::Json(error.to_string()))?;
+        match self.format {
+            ProviderFormat::OpenAiCompatible => self.decode_openai(frame.event.as_deref(), &value),
+            ProviderFormat::OpenAiResponses => {
+                self.decode_responses(frame.event.as_deref(), &value)
+            }
+            ProviderFormat::Gemini => self.decode_gemini(&value),
+            ProviderFormat::Anthropic => self.decode_anthropic(frame.event.as_deref(), &value),
+        }
+    }
+
+    fn decode_openai(
+        &mut self,
+        event: Option<&str>,
+        value: &Value,
+    ) -> Result<Vec<ProviderEvent>, ByokError> {
+        if let Some(error) = provider_error(value) {
+            return Ok(vec![error]);
+        }
+        let mut events = Vec::new();
+        if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+            if !usage.is_object() {
+                return Err(ByokError::InvalidField("usage".into()));
+            }
+            self.apply_openai_usage(usage)?;
+            events.push(ProviderEvent::Usage(Box::new(
+                self.usage.snapshot(&self.metadata),
+            )));
+        }
+        let choices = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                if event == Some("error") {
+                    ByokError::InvalidField("OpenAI error event lacked an error object".into())
+                } else {
+                    ByokError::InvalidField("OpenAI event lacked choices".into())
+                }
+            })?;
+        if let Some(choice) = choices.first() {
+            if let Some(delta) = choice.get("delta") {
+                self.calls.openai(delta)?;
+                if let Some(text) = delta.get("content").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    events.push(ProviderEvent::TextDelta(text.to_owned()));
+                }
+                for key in ["reasoning_content", "reasoning"] {
+                    if let Some(text) = delta.get(key).and_then(Value::as_str) {
+                        if !text.is_empty() {
+                            events.push(ProviderEvent::ThinkingDelta(text.to_owned()));
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                // A choice can stop before the final usage-only packet. Only [DONE]
+                // terminates this stream, regardless of HTTP packet boundaries.
+                self.finish_reason = Some(reason.to_owned());
+            }
+        }
+        Ok(events)
+    }
+
+    fn decode_anthropic(
+        &mut self,
+        event: Option<&str>,
+        value: &Value,
+    ) -> Result<Vec<ProviderEvent>, ByokError> {
+        if let Some(error) = provider_error(value) {
+            return Ok(vec![error]);
+        }
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .or(event)
+            .unwrap_or_default();
+        self.calls.anthropic(kind, value)?;
+        match kind {
+            "message_start" => {
+                if let Some(usage) = value.pointer("/message/usage") {
+                    self.apply_anthropic_usage(usage)?;
+                    Ok(vec![ProviderEvent::Usage(Box::new(
+                        self.usage.snapshot(&self.metadata),
+                    ))])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            "content_block_delta" => {
+                let delta = value
+                    .get("delta")
+                    .ok_or_else(|| ByokError::InvalidField("missing content delta".into()))?;
+                match delta
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                {
+                    "text_delta" => Ok(delta
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(|text| vec![ProviderEvent::TextDelta(text.to_owned())])
+                        .unwrap_or_default()),
+                    "thinking_delta" => Ok(delta
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(|text| vec![ProviderEvent::ThinkingDelta(text.to_owned())])
+                        .unwrap_or_default()),
+                    _ => Ok(Vec::new()),
+                }
+            }
+            "message_delta" => {
+                let mut events = Vec::new();
+                if let Some(usage) = value.get("usage") {
+                    self.apply_anthropic_usage(usage)?;
+                    events.push(ProviderEvent::Usage(Box::new(
+                        self.usage.snapshot(&self.metadata),
+                    )));
+                }
+                if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.finish_reason = Some(reason.to_owned());
+                }
+                Ok(events)
+            }
+            "message_stop" => self.terminal_events(),
+            "ping" | "content_block_start" | "content_block_stop" => Ok(Vec::new()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn apply_openai_usage(&mut self, usage: &Value) -> Result<(), ByokError> {
+        if let Some(input) = optional_u32(usage, "prompt_tokens")? {
+            self.usage.input_tokens = Some(input);
+        }
+        if let Some(output) = optional_u32(usage, "completion_tokens")? {
+            self.usage.output_tokens = Some(output);
+        }
+        // Chat Completions charges cache creation as regular input. A missing
+        // cache *read* breakdown remains unknown, including on partial frames.
+        self.usage.cache_write_tokens = Some(0);
+        let cached = match usage.get("prompt_tokens_details") {
+            Some(details) => optional_u32(details, "cached_tokens")?,
+            None => None,
+        };
+        if let Some(cache_read) = cached.or(optional_u32(usage, "prompt_cache_hit_tokens")?) {
+            self.usage.cache_read_tokens = Some(cache_read);
+        }
+        if let Some(details) = usage.get("completion_tokens_details")
+            && let Some(reasoning) = optional_u32(details, "reasoning_tokens")?
+        {
+            self.usage.reasoning_tokens = Some(reasoning);
+        }
+        self.usage.recompute_uncached()
+    }
+
+    fn apply_anthropic_usage(&mut self, usage: &Value) -> Result<(), ByokError> {
+        if let Some(value) = optional_u32(usage, "input_tokens")? {
+            self.usage.uncached_tokens = Some(value);
+        }
+        if let Some(value) = optional_u32(usage, "output_tokens")? {
+            self.usage.output_tokens = Some(value);
+        }
+        if let Some(value) = optional_u32(usage, "cache_read_input_tokens")? {
+            self.usage.cache_read_tokens = Some(value);
+        }
+        if let Some(value) = optional_u32(usage, "cache_creation_input_tokens")? {
+            self.usage.cache_write_tokens = Some(value);
+        }
+        self.usage.recompute_anthropic_input()
+    }
+}
+
+fn optional_u32(value: &Value, key: &str) -> Result<Option<u32>, ByokError> {
+    let Some(value) = value.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let number = value
+        .as_u64()
+        .ok_or_else(|| ByokError::InvalidField(key.into()))?;
+    u32::try_from(number)
+        .map(Some)
+        .map_err(|_| ByokError::InvalidField(key.into()))
+}
+
+fn provider_error(value: &Value) -> Option<ProviderEvent> {
+    let error = value.get("error")?;
+    let code = error
+        .get("type")
+        .or_else(|| error.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("provider_error")
+        .to_owned();
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("provider returned an error")
+        .to_owned();
+    let retryable = error
+        .get("retryable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(ProviderEvent::Error {
+        code,
+        message,
+        retryable,
+    })
+}

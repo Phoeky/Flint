@@ -1,0 +1,766 @@
+use flint_core::{
+    NativeToolCancellationToken, NativeToolContext, NativeToolError, NativeToolResult, NativeTools,
+    PermissionReason,
+};
+use flint_protocol::{AgentMode, Confidence, ModelRole, Usage};
+use flint_storage::{AskOutcome, History, StoredText};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct Fixture {
+    tools: NativeTools,
+    history: History,
+    work: PathBuf,
+    _temp: tempfile::TempDir,
+}
+
+fn fixture() -> Test<Fixture> {
+    let temp = tempfile::tempdir()?;
+    let work = temp.path().join("work");
+    fs::create_dir(&work)?;
+    let store = temp.path().join("store");
+    let history = History::open(&store)?;
+    history.init_desktop()?;
+    let tools = NativeTools::open(&work, History::open(&store)?)?;
+    Ok(Fixture {
+        tools,
+        history,
+        work,
+        _temp: temp,
+    })
+}
+
+fn context(mode: AgentMode) -> NativeToolContext<'static> {
+    NativeToolContext {
+        session_id: "session",
+        task_id: "task",
+        turn_id: "turn",
+        call_id: "edit",
+        mode,
+        plan_approved: false,
+        approved_plan_scope: &[],
+        can_intercept_effects: true,
+        approval_request_id: None,
+        now_ms: 100,
+        deadline: Instant::now() + Duration::from_secs(10),
+        cancellation: NativeToolCancellationToken::default(),
+    }
+}
+
+fn usage() -> Usage {
+    Usage {
+        request_id: "fixture".into(),
+        provider: "fixture".into(),
+        model: "fixture".into(),
+        role: ModelRole::Executor,
+        confidence: Confidence::Unknown,
+        input_tokens: None,
+        output_tokens: None,
+        reasoning_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        uncached_tokens: None,
+        context_used: None,
+        context_limit: None,
+        cost: None,
+    }
+}
+
+fn completed(result: NativeToolResult) -> Test<(String, String)> {
+    let NativeToolResult::Completed {
+        output,
+        snapshot_id: Some(id),
+    } = result
+    else {
+        return Err("expected a completed journaled edit".into());
+    };
+    Ok((output, id))
+}
+
+fn blocked(result: Result<NativeToolResult, NativeToolError>) -> bool {
+    matches!(result, Err(_) | Ok(NativeToolResult::Denied { .. }))
+}
+
+#[test]
+fn edit_and_shell_replace_snapshot_diff_and_undo() -> Test {
+    let mut f = fixture()?;
+    let ctx = context(AgentMode::SandboxAuto);
+    let path = Path::new("文件.txt");
+    let original = "first\r\n原文\r\nend";
+    fs::write(f.work.join(path), original)?;
+    let initial = usage();
+    let writer = f
+        .history
+        .start_streamed_ask("session", "task", "turn", "edit", &initial, 1)?;
+    let (summary, id) =
+        completed(
+            f.tools
+                .replace_in_file(&ctx, path, "原文", "new\r\nline", None)?,
+        )?;
+    assert_eq!(summary, "Replaced 1 occurrence(s) in 文件.txt (+2 -1)");
+    assert_eq!(
+        fs::read(f.work.join(path))?,
+        "first\r\nnew\r\nline\r\nend".as_bytes()
+    );
+    writer.finish(AskOutcome::Answered("done"), 200)?;
+    let before = f.history.before_image("session", "turn", &id)?;
+    assert_eq!(before.content.as_deref(), Some(original.as_bytes()));
+    let diffs = f.history.turn_diffs("session", 1)?;
+    let [(_, StoredText::Inline(diff))] = diffs.as_slice() else {
+        return Err("missing diff".into());
+    };
+    assert!(
+        diff.as_str().contains("-原文")
+            && diff.as_str().contains("+new")
+            && diff.as_str().contains("+line")
+    );
+    f.tools.undo_turn("session", "turn")?;
+    assert_eq!(fs::read(f.work.join(path))?, original.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn edit_and_shell_replacement_diagnostics_are_exact_and_private() -> Test {
+    let mut f = fixture()?;
+    let path = Path::new("sample");
+    let original = "aa aa\r\nmiddle\r\naa";
+    fs::write(f.work.join(path), original)?;
+    let ctx = context(AgentMode::FullAuto);
+    for (needle, details) in [
+        ("aa", &["found 3", "lines 1, 1, 3"][..]),
+        ("aa\nmiddle", &["0 matches", "3 lines", "CRLF/LF"]),
+        ("missing", &["0 matches", "3 lines"]),
+    ] {
+        let Err(NativeToolError::PatchMismatch(message)) =
+            f.tools.replace_in_file(&ctx, path, needle, "bb", None)
+        else {
+            return Err("expected mismatch".into());
+        };
+        assert!(details.iter().all(|s| message.contains(s)));
+        assert!(!message.contains("middle"));
+        if needle == "missing" {
+            assert!(!message.contains("CRLF"));
+        }
+    }
+    for (old, n) in [("", 1), ("aa", 0), ("aa", usize::MAX)] {
+        assert!(matches!(
+            f.tools.replace_in_file(&ctx, path, old, "bb", Some(n)),
+            Err(NativeToolError::InvalidInput(_))
+        ));
+    }
+    assert!(
+        f.tools
+            .replace_in_file(&ctx, path, "aa", &"b".repeat(6 * 1024 * 1024), Some(3))
+            .is_err()
+    );
+    assert_eq!(fs::read(f.work.join(path))?, original.as_bytes());
+    let (summary, _) = completed(f.tools.replace_in_file(&ctx, path, "aa", "bb", Some(3))?)?;
+    assert!(summary.contains("3 occurrence(s)") && summary.ends_with("(+3 -3)"));
+    assert_eq!(fs::read(f.work.join(path))?, b"bb bb\r\nmiddle\r\nbb");
+    fs::write(f.work.join(path), format!("aaaa\n{}", "a\n".repeat(5000)))?;
+    let Err(NativeToolError::PatchMismatch(positions)) =
+        f.tools.replace_in_file(&ctx, path, "a", "b", None)
+    else {
+        return Err("expected dense mismatch".into());
+    };
+    assert!(positions.contains("5004 matches") && positions.ends_with("1 (x4), 2-5001"));
+    Ok(())
+}
+
+#[test]
+fn edit_and_shell_nested_create_overwrite_diff_and_undo() -> Test {
+    let mut f = fixture()?;
+    let ctx = context(AgentMode::SandboxAuto);
+    let new = Path::new("src/深层/file.txt");
+    let old = Path::new("old.txt");
+    fs::write(f.work.join(old), b"old\r\n")?;
+    let target = f.tools.resolve_edit_scope(new)?;
+    assert_eq!(target, fs::canonicalize(&f.work)?.join(new));
+    assert!(!f.work.join("src").exists());
+    let initial = usage();
+    let writer = f
+        .history
+        .start_streamed_ask("session", "task", "turn", "write", &initial, 1)?;
+    let (_, created) = completed(
+        f.tools
+            .write_file_with_overwrite(&ctx, new, "new\n", false)?,
+    )?;
+    assert!(
+        f.tools
+            .write_file_with_overwrite(&ctx, new, "bad", false)
+            .is_err()
+    );
+    assert_eq!(fs::read(&target)?, b"new\n");
+    let overwrite = NativeToolContext {
+        call_id: "overwrite",
+        ..ctx
+    };
+    let (_, replaced) = completed(
+        f.tools
+            .write_file_with_overwrite(&overwrite, old, "after\n", true)?,
+    )?;
+    assert_eq!(fs::read(f.work.join(old))?, b"after\n");
+    writer.finish(AskOutcome::Answered("done"), 200)?;
+    assert!(
+        f.history
+            .before_image("session", "turn", &created)?
+            .content
+            .is_none()
+    );
+    assert_eq!(
+        f.history
+            .before_image("session", "turn", &replaced)?
+            .content
+            .as_deref(),
+        Some(b"old\r\n".as_slice())
+    );
+    let diffs = f.history.turn_diffs("session", 1)?;
+    assert_eq!(diffs.len(), 2);
+    for (path, body) in diffs {
+        let StoredText::Inline(diff) = body else {
+            return Err("missing inline diff".into());
+        };
+        if Path::new(&path) == old {
+            assert!(diff.as_str().contains("-old") && diff.as_str().contains("+after"));
+        } else {
+            assert_eq!(Path::new(&path), new);
+            assert!(diff.as_str().contains("--- /dev/null") && diff.as_str().contains("+new"));
+        }
+    }
+    f.tools.undo_turn("session", "turn")?;
+    assert!(!target.exists());
+    assert_eq!(fs::read(f.work.join(old))?, b"old\r\n");
+    Ok(())
+}
+
+#[test]
+fn edit_and_shell_permissions_precede_directory_creation_and_bind_exact_targets() -> Test {
+    let mut f = fixture()?;
+    let target = Path::new("nested/path/a");
+    let other = Path::new("nested/path/b");
+    let scope = [f.tools.resolve_edit_scope(target)?];
+    let ctx = NativeToolContext {
+        plan_approved: true,
+        approved_plan_scope: &scope,
+        ..context(AgentMode::Plan)
+    };
+    let NativeToolResult::AwaitingApproval { request, reason } = f
+        .tools
+        .write_file_with_overwrite(&ctx, other, "new", false)?
+    else {
+        return Err("scope expanded".into());
+    };
+    assert_eq!(reason, PermissionReason::OutsideApprovedPlan);
+    assert_eq!(
+        Path::new(&request.target),
+        f.tools.resolve_edit_scope(other)?
+    );
+    for denied in [
+        context(AgentMode::Ask),
+        NativeToolContext {
+            can_intercept_effects: false,
+            ..context(AgentMode::FullAuto)
+        },
+    ] {
+        assert!(matches!(
+            f.tools.create_file(&denied, target, b"bad")?,
+            NativeToolResult::Denied { .. }
+        ));
+    }
+    assert!(matches!(
+        f.tools
+            .create_file(&context(AgentMode::Plan), target, b"x")?,
+        NativeToolResult::AwaitingApproval {
+            reason: PermissionReason::PlanApprovalRequired,
+            ..
+        }
+    ));
+    assert!(!f.work.join("nested").exists());
+    assert!(f.history.reply_permission_request(
+        &request.request_id,
+        "session",
+        "task",
+        true,
+        110
+    )?);
+    let approved = NativeToolContext {
+        approval_request_id: Some(&request.request_id),
+        now_ms: 120,
+        ..ctx
+    };
+    assert!(matches!(
+        f.tools
+            .write_file_with_overwrite(&approved, other, "new", true),
+        Err(NativeToolError::ApprovalMismatch)
+    ));
+    fs::create_dir(f.work.join("nested"))?;
+    assert!(matches!(
+        f.tools.create_file(&approved, other, b"new"),
+        Err(NativeToolError::ApprovalMismatch)
+    ));
+    assert!(!f.work.join("nested/path").exists());
+    let scoped = NativeToolContext {
+        approval_request_id: None,
+        ..approved
+    };
+    completed(f.tools.create_file(&scoped, target, b"ok")?)?;
+    assert_eq!(fs::read(f.work.join(target))?, b"ok");
+    Ok(())
+}
+
+#[test]
+fn edit_and_shell_paths_links_and_reserved_names_are_blocked() -> Test {
+    let mut f = fixture()?;
+    let ctx = context(AgentMode::FullAuto);
+    let outside = f.work.with_file_name("outside");
+    fs::create_dir(&outside)?;
+    fs::write(outside.join("file"), "before")?;
+    #[cfg(windows)]
+    {
+        let image = fs::canonicalize(r"\\?\GLOBALROOT\SystemRoot\System32\cmd.exe")?;
+        let status = std::process::Command::new(image)
+            .current_dir(&f.work)
+            .env_clear()
+            .args(["/D", "/C", "mklink", "/J", "link", r"..\outside"])
+            .output()?;
+        assert!(status.status.success(), "junction creation failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, f.work.join("link"))?;
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(outside.join("file"), f.work.join("symlink"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("file"), f.work.join("symlink"))?;
+    #[cfg(windows)]
+    assert!(blocked(query(&mut f.tools, &ctx, "link", "/?", None)));
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(outside.join("file"), f.work.join("Cargo.toml"))?;
+        assert!(blocked(query(
+            &mut f.tools,
+            &ctx,
+            ".",
+            ".:Cargo.toml",
+            None
+        )));
+    }
+    fs::hard_link(outside.join("file"), f.work.join("alias"))?;
+    for name in [
+        "link/file",
+        "link/missing/file",
+        "../outside/file",
+        "dir/../../outside/file",
+        "alias",
+        "symlink",
+        ".Git/config",
+        "new/.git/config",
+        "other:stream",
+        "new./x",
+        "COM1.txt",
+        "bad\0path",
+        "new/../file",
+    ] {
+        let path = Path::new(name);
+        assert!(f.tools.resolve_edit_scope(path).is_err());
+        assert!(blocked(
+            f.tools.write_file_with_overwrite(&ctx, path, "after", true)
+        ));
+        assert!(blocked(
+            f.tools.replace_in_file(&ctx, path, "before", "after", None)
+        ));
+    }
+    assert!(blocked(f.tools.replace_in_file(
+        &ctx,
+        &outside.join("file"),
+        "before",
+        "after",
+        None
+    )));
+    assert!(blocked(f.tools.write_file(
+        &ctx,
+        &outside.join("file"),
+        b"bad"
+    )));
+    assert_eq!(fs::read(outside.join("file"))?, b"before");
+    assert!(!outside.join("missing").exists());
+    Ok(())
+}
+
+#[test]
+fn edit_and_shell_replacement_grant_rechecks_identity_and_consumes_once() -> Test {
+    let mut f = fixture()?;
+    let path = Path::new("source");
+    fs::write(f.work.join(path), "one")?;
+    let ask = context(AgentMode::Ask);
+    assert!(matches!(
+        f.tools.replace_in_file(&ask, path, "one", "two", None)?,
+        NativeToolResult::Denied {
+            reason: PermissionReason::WriteDeniedInAsk
+        }
+    ));
+    let ctx = NativeToolContext {
+        plan_approved: true,
+        ..context(AgentMode::Plan)
+    };
+    let NativeToolResult::AwaitingApproval { request, reason } =
+        f.tools.replace_in_file(&ctx, path, "one", "two", None)?
+    else {
+        return Err("missing patch approval".into());
+    };
+    assert_eq!(reason, PermissionReason::OutsideApprovedPlan);
+    assert!(request.arguments[0].contains("replace_in_file"));
+    assert!(f.history.reply_permission_request(
+        &request.request_id,
+        "session",
+        "task",
+        true,
+        110
+    )?);
+    let grant = NativeToolContext {
+        approval_request_id: Some(&request.request_id),
+        now_ms: 120,
+        ..ctx
+    };
+    assert!(matches!(
+        f.tools.replace_in_file(&grant, path, "one", "three", None),
+        Err(NativeToolError::ApprovalMismatch)
+    ));
+    assert!(matches!(
+        f.tools.apply_patch(&grant, path, "@@ -1 +1 @@\n-one\n+two"),
+        Err(NativeToolError::ApprovalMismatch)
+    ));
+    assert_eq!(fs::read(f.work.join(path))?, b"one");
+    #[cfg(windows)]
+    {
+        // An open reader must prevent publication before the one-shot grant
+        // is spent. Closing it should allow the exact same request to finish.
+        let reader = fs::File::open(f.work.join(path))?;
+        assert!(
+            matches!(f.tools.replace_in_file(&grant, path, "one", "two", None),
+            Err(NativeToolError::Io(e)) if e.raw_os_error() == Some(32))
+        );
+        assert!(matches!(
+            f.history
+                .permission_request(&request.request_id)?
+                .map(|p| p.state),
+            Some(flint_storage::PermissionRequestState::Approved)
+        ));
+        assert!(
+            f.history
+                .unconfirmed_native_snapshot("session", "task")?
+                .is_none()
+        );
+        assert_eq!(fs::read(f.work.join(path))?, b"one");
+        drop(reader);
+    }
+    completed(f.tools.replace_in_file(&grant, path, "one", "two", None)?)?;
+    assert_eq!(fs::read(f.work.join(path))?, b"two");
+    assert!(matches!(
+        f.history
+            .permission_request(&request.request_id)?
+            .map(|p| p.state),
+        Some(flint_storage::PermissionRequestState::Consumed)
+    ));
+    Ok(())
+}
+
+#[test]
+fn edit_and_shell_nested_plan_grant_revisions_and_undo_conflict() -> Test {
+    let mut f = fixture()?;
+    let path = Path::new("new/目录/deep/file.txt");
+    let exact = [f.tools.resolve_edit_scope(path)?];
+    let initial = usage();
+    let mut owner = History::open(&f.work.with_file_name("store"))?;
+    let writer = owner.start_streamed_ask("session", "task", "turn", "new", &initial, 1)?;
+    let ctx = NativeToolContext {
+        plan_approved: true,
+        ..context(AgentMode::Plan)
+    };
+    let NativeToolResult::AwaitingApproval { request, reason } = f
+        .tools
+        .write_file_with_overwrite(&ctx, path, "alpha", false)?
+    else {
+        return Err("expected exact file approval".into());
+    };
+    assert_eq!(reason, PermissionReason::OutsideApprovedPlan);
+    assert_eq!(Path::new(&request.target), exact[0]);
+    assert!(!f.work.join("new").exists());
+    assert!(f.history.reply_permission_request(
+        &request.request_id,
+        "session",
+        "task",
+        true,
+        110
+    )?);
+    let approved = NativeToolContext {
+        approval_request_id: Some(&request.request_id),
+        now_ms: 120,
+        ..ctx
+    };
+    assert!(matches!(
+        f.tools.create_file(&approved, path, b"beta"),
+        Err(NativeToolError::ApprovalMismatch)
+    ));
+    assert!(!f.work.join("new").exists());
+    let (_, original) = completed(f.tools.create_file(&approved, path, b"alpha")?)?;
+    assert!(
+        f.history
+            .before_image("session", "turn", &original)?
+            .content
+            .is_none()
+    );
+    assert_eq!(f.tools.resolve_edit_scope(path)?, exact[0]);
+    let scoped = NativeToolContext {
+        call_id: "revision",
+        approved_plan_scope: &exact,
+        plan_approved: true,
+        ..context(AgentMode::Plan)
+    };
+    completed(f.tools.replace_in_file(&scoped, path, "alpha", "β", None)?)?;
+    writer.finish(AskOutcome::Answered("done"), 200)?;
+    let diffs = f.history.turn_diffs("session", 1)?;
+    let [(_, StoredText::Inline(diff))] = diffs.as_slice() else {
+        return Err("expected one cumulative diff".into());
+    };
+    assert!(diff.as_str().contains("--- /dev/null") && diff.as_str().contains("+β"));
+    fs::write(&exact[0], "concurrent")?;
+    assert!(matches!(
+        f.tools.undo_turn("session", "turn"),
+        Err(NativeToolError::TargetChanged)
+    ));
+    assert_eq!(fs::read(&exact[0])?, b"concurrent");
+    fs::write(&exact[0], "β")?;
+    f.tools.undo_turn("session", "turn")?;
+    assert!(!exact[0].exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn edit_and_shell_plan_cannot_follow_a_redirected_scope() -> Test {
+    let mut f = fixture()?;
+    let scope = [f.tools.resolve_edit_scope(Path::new("planned"))?];
+    let other = f.work.join("other");
+    fs::write(&other, "original")?;
+    std::os::windows::fs::symlink_file(&other, &scope[0])?;
+    let ctx = NativeToolContext {
+        plan_approved: true,
+        approved_plan_scope: &scope,
+        ..context(AgentMode::Plan)
+    };
+    assert!(blocked(f.tools.replace_in_file(
+        &ctx,
+        Path::new("other"),
+        "original",
+        "changed",
+        None
+    )));
+    assert_eq!(fs::read(other)?, b"original");
+    Ok(())
+}
+
+#[test]
+fn edit_and_shell_no_new_parents_on_size_or_audit_failure() -> Test {
+    let mut f = fixture()?;
+    let path = Path::new("missing/parent/file");
+    let ctx = context(AgentMode::SandboxAuto);
+    assert!(matches!(
+        f.tools
+            .write_file_with_overwrite(&ctx, path, vec![0; 16 * 1024 * 1024 + 1], true),
+        Err(NativeToolError::InvalidInput(_))
+    ));
+    let db = rusqlite::Connection::open(f.work.with_file_name("store").join("history.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_intent BEFORE INSERT ON native_effects
+        BEGIN SELECT RAISE(ABORT,'intent unavailable'); END;",
+    )?;
+    let result = f
+        .tools
+        .write_file_with_overwrite(&ctx, path, "after", false);
+    assert!(result.is_err_and(|e| e.to_string().contains("intent unavailable")));
+    assert!(!f.work.join("missing").exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn query(
+    tools: &mut NativeTools,
+    ctx: &NativeToolContext<'_>,
+    cwd: &str,
+    arg: &str,
+    limit: Option<usize>,
+) -> Result<NativeToolResult, NativeToolError> {
+    tools.run_workspace_command(
+        ctx,
+        "where",
+        vec![arg.into()],
+        Some(cwd.into()),
+        None,
+        limit,
+    )
+}
+
+#[cfg(windows)]
+fn command_output(result: NativeToolResult) -> Test<String> {
+    let NativeToolResult::Completed {
+        output,
+        snapshot_id: None,
+    } = result
+    else {
+        return Err("expected completed workspace query".into());
+    };
+    Ok(output)
+}
+
+#[cfg(windows)]
+#[test]
+fn edit_and_shell_windows_cwd_ticket_binding_and_replay() -> Test {
+    let mut f = fixture()?;
+    let dir = f.work.join("nested");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("Cargo.toml"), b"fixture")?;
+    // A project-local image must have no influence on executable resolution.
+    fs::write(dir.join("where.exe"), b"invalid image")?;
+    let ctx = context(AgentMode::SandboxAuto);
+    let arg = ".:Cargo.toml";
+    let NativeToolResult::AwaitingApproval { request, reason } =
+        query(&mut f.tools, &ctx, "nested", arg, None)?
+    else {
+        return Err("missing command approval".into());
+    };
+    assert_eq!(reason, PermissionReason::HighRiskOperation);
+    assert_eq!(request.operation, "run_workspace_command");
+    assert_eq!(Path::new(&request.target), fs::canonicalize(&dir)?);
+    assert!(request.arguments.iter().any(|s| s == arg));
+    assert!(f.history.reply_permission_request(
+        &request.request_id,
+        "session",
+        "task",
+        true,
+        110
+    )?);
+    let approved = NativeToolContext {
+        approval_request_id: Some(&request.request_id),
+        now_ms: 120,
+        ..ctx
+    };
+    for (cwd, param, limit) in [
+        (".", arg, None),
+        ("nested", "/?", None),
+        ("nested", arg, Some(16)),
+    ] {
+        assert!(matches!(
+            query(&mut f.tools, &approved, cwd, param, limit),
+            Err(NativeToolError::ApprovalMismatch)
+        ));
+    }
+    let text = command_output(query(&mut f.tools, &approved, "nested", arg, None)?)?;
+    assert!(text.starts_with("exit_code=0 elapsed_ms="));
+    assert!(text.contains(r"nested\Cargo.toml"));
+    assert!(matches!(
+        query(&mut f.tools, &approved, "nested", arg, None)?,
+        NativeToolResult::Denied {
+            reason: PermissionReason::ApprovalRejected
+        }
+    ));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn edit_and_shell_real_output_limits_and_denials() -> Test {
+    let mut f = fixture()?;
+    let ctx = context(AgentMode::FullAuto);
+    let text = command_output(query(&mut f.tools, &ctx, ".", "/?", Some(32))?)?;
+    assert!(text.starts_with("exit_code=0 elapsed_ms="));
+    assert!(text.contains("[truncated]") && text.len() <= 112);
+    let miss = command_output(query(&mut f.tools, &ctx, ".", ".:README.md", None)?)?;
+    assert!(miss.starts_with("exit_code=1 ") && miss.contains("stderr:"));
+    assert!(matches!(
+        query(&mut f.tools, &context(AgentMode::Ask), ".", "/?", None)?,
+        NativeToolResult::Denied {
+            reason: PermissionReason::HighRiskOperation
+        }
+    ));
+    let limited = NativeToolContext {
+        can_intercept_effects: false,
+        ..context(AgentMode::FullAuto)
+    };
+    assert!(matches!(
+        query(&mut f.tools, &limited, ".", "/?", None)?,
+        NativeToolResult::Denied {
+            reason: PermissionReason::UnsupportedAutomaticControl
+        }
+    ));
+    for (p, arg) in [
+        ("", ""),
+        ("cmd", "/c"),
+        ("powershell", "-Command"),
+        ("sh", "-c"),
+        ("script.bat", ""),
+        ("cargo", "test"),
+        ("git", "status"),
+        ("where.exe", "..:file"),
+        ("where", "*"),
+        ("where", ".:Cargo.toml & more"),
+        ("where", "/?\0"),
+        ("where\0", "/?"),
+        ("./where", "/?"),
+        ("del", "file"),
+        ("where", "C:/file"),
+    ] {
+        assert!(blocked(f.tools.run_workspace_command(
+            &ctx,
+            p,
+            vec![arg.into()],
+            None,
+            None,
+            None
+        )));
+    }
+    for path in [
+        PathBuf::from("../escape"),
+        f.work.with_file_name("store"),
+        f.work.to_owned(),
+        "dir/..".into(),
+        ".git".into(),
+        "bad\0path".into(),
+        "missing".into(),
+    ] {
+        assert!(blocked(f.tools.run_workspace_command(
+            &ctx,
+            "where",
+            vec!["/?".into()],
+            Some(path),
+            None,
+            None
+        )));
+    }
+    for (ms, limit) in [(0, 1), (120_001, 1), (50, 256 * 1024 + 1), (500, 0)] {
+        assert!(blocked(f.tools.run_workspace_command(
+            &ctx,
+            "where",
+            vec!["/?".into()],
+            None,
+            Some(ms),
+            Some(limit)
+        )));
+    }
+    let cancelled = context(AgentMode::FullAuto);
+    cancelled.cancellation.cancel();
+    assert!(matches!(
+        query(&mut f.tools, &cancelled, ".", "/?", None),
+        Err(NativeToolError::Cancelled)
+    ));
+    assert!(matches!(
+        f.tools
+            .run_workspace_command(&ctx, "where", vec!["/?".into()], None, Some(1), None),
+        Err(NativeToolError::TimedOut)
+    ));
+    Ok(())
+}

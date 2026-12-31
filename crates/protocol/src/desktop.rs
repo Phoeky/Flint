@@ -1,0 +1,629 @@
+//! Current-user desktop control frames. No command is a journal payload.
+use crate::{AgentMode, BackendControl, HistoryArtifact, ModelRole, Usage, WireU64};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ByokFormat {
+    OpenAiCompatible,
+    Anthropic,
+    OpenAiResponses,
+    Gemini,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Off,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub format: ByokFormat,
+    pub base_url: String,
+    pub enabled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelConfig {
+    pub provider_id: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub context_limit: Option<u32>,
+    /// Absent in older settings. Infer from the saved rates and multiplier.
+    pub custom_pricing: Option<bool>,
+    pub input_tier: Option<Box<crate::InputPriceTier>>,
+    pub supports_reasoning: Option<bool>,
+    /// Decimal USD per million tokens. Unspecified prices remain unknown.
+    pub input_price: Option<String>,
+    pub output_price: Option<String>,
+    pub cache_read_price: Option<String>,
+    pub cache_write_price: Option<String>,
+    pub multiplier: String,
+    pub enabled: bool,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRef {
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleRouting {
+    pub planner: Option<ModelRef>,
+    pub executor: Option<ModelRef>,
+    pub summarizer: Option<ModelRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShortcutBinding {
+    pub action: String,
+    pub chord: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptTemplate {
+    pub name: String,
+    pub content: String,
+    pub workspace_id: Option<u32>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    pub id: String,
+    pub workspace_id: Option<u32>,
+    pub program: String,
+    pub arguments: Vec<String>,
+    pub read_only: bool,
+    /// Absent or null selects stdio. SSE requires an empty program and no arguments.
+    pub endpoint: Option<String>,
+}
+
+impl McpServer {
+    pub fn target(&self) -> &str {
+        self.endpoint.as_deref().unwrap_or(&self.program)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopSettings {
+    pub shortcuts: Option<Vec<ShortcutBinding>>,
+    pub providers: Vec<ProviderConfig>,
+    pub models: Vec<ModelConfig>,
+    pub routing: RoleRouting,
+    pub left_width: u32,
+    pub right_width: u32,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            shortcuts: None,
+            providers: Vec::new(),
+            models: Vec::new(),
+            routing: RoleRouting::default(),
+            left_width: 248,
+            right_width: 320,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum ExportFormat {
+    Markdown,
+    Json,
+}
+
+/// Deliberately no Debug. The credential only travels toward the daemon.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum DesktopCommand {
+    McpServers {},
+    RegisterMcp {
+        server: McpServer,
+    },
+    ResolveMcp {
+        request_id: String,
+        approved: bool,
+    },
+    RemoveMcp {
+        id: String,
+    },
+    PromptTemplates {
+        workspace_id: Option<u32>,
+    },
+    SetShortcuts {
+        shortcuts: Option<Vec<ShortcutBinding>>,
+    },
+    ServerInfo {},
+    Shutdown {
+        force: bool,
+    },
+    Sessions {
+        before: Option<u32>,
+        archived: Option<bool>,
+    },
+    SearchHistory {
+        query: String,
+        workspace_id: Option<u32>,
+        limit: u32,
+    },
+    RenameSession {
+        session_id: String,
+        title: String,
+    },
+    ArchiveSession {
+        session_id: String,
+        archived: bool,
+    },
+    PinSession {
+        session_id: String,
+        pinned: bool,
+    },
+    DeleteSession {
+        session_id: String,
+    },
+    RemoveWorkspace {
+        workspace_id: u32,
+    },
+    ExportSession {
+        session_id: String,
+        format: ExportFormat,
+    },
+    ContinueExport {
+        session_id: String,
+        format: ExportFormat,
+        after: u32,
+        through: u32,
+    },
+    Create {
+        workspace_id: Option<u32>,
+    },
+    AddWorkspace {
+        root_path: String,
+    },
+    GitBranches {
+        workspace_id: u32,
+    },
+    GitRemotes {
+        workspace_id: u32,
+    },
+    /// Each write is a proposal. Only ResolveGit on the same connection can execute it.
+    GitSwitchBranch {
+        workspace_id: u32,
+        branch: String,
+        create: bool,
+    },
+    WorktreeCommit {
+        session_id: String,
+        turn_id: String,
+        message: String,
+    },
+    WorktreeMerge {
+        session_id: String,
+        turn_id: String,
+        target_branch: String,
+    },
+    WorktreeDiscard {
+        session_id: String,
+        turn_id: String,
+        confirm: bool,
+    },
+    GitPush {
+        workspace_id: u32,
+        remote: String,
+        source_branch: String,
+        target_branch: String,
+    },
+    ResolveGit {
+        request_id: String,
+        approved: bool,
+    },
+    WorktreeSummary {
+        session_id: String,
+        turn_id: String,
+    },
+    WorkspaceStatus {
+        workspace_id: u32,
+    },
+    SaveProvider {
+        provider: ProviderConfig,
+        credential: Option<String>,
+    },
+    RemoveProvider {
+        provider_id: String,
+    },
+    TestProvider {
+        provider_id: String,
+    },
+    FetchModels {
+        provider_id: String,
+    },
+    SaveModel {
+        model: ModelConfig,
+    },
+    RemoveModel {
+        model: ModelRef,
+    },
+    SetRouting {
+        routing: RoleRouting,
+    },
+    SelectModel {
+        session_id: String,
+        model: Option<ModelRef>,
+    },
+    SelectPlanner {
+        session_id: String,
+        enabled: bool,
+    },
+    SelectCli {
+        session_id: String,
+    },
+    SetWidths {
+        left_width: u32,
+        right_width: u32,
+    },
+    SelectMode {
+        session_id: String,
+        mode: AgentMode,
+    },
+    Control {
+        session_id: String,
+        command: BackendControl,
+    },
+    ReadArtifact {
+        session_id: String,
+        turn_id: String,
+        call_id: String,
+        offset: u32,
+    },
+    ReadTerminal {
+        session_id: String,
+        turn_id: String,
+        /// Byte cursor, independent of the durable event journal.
+        after: WireU64,
+    },
+    ReadUsage {
+        session_id: String,
+        /// Exclusive snapshot cursor from this session, independent of event replay.
+        before_sequence: Option<WireU64>,
+        limit: u32,
+    },
+    /// Explicit, session-only read. Paging individual requests never rescans history.
+    ReadUsageTotals {
+        session_id: String,
+    },
+    Changes {
+        session_id: String,
+        before: Option<u32>,
+    },
+    /// Read-only check of one recorded checkout. Never take a path from the client.
+    CheckWorktree {
+        session_id: String,
+        turn_id: String,
+    },
+    Undo {
+        session_id: String,
+        turn_id: String,
+    },
+    TrimTools {
+        session_id: String,
+    },
+    /// Separate verb so a stale client cannot dispatch to the other engine.
+    SendCli {
+        session_id: String,
+        turn_id: String,
+        prompt: String,
+    },
+    /// Each chunk is independently base64 encoded. Offsets count decoded bytes.
+    UploadImage {
+        session_id: String,
+        turn_id: String,
+        image_id: String,
+        mime_type: String,
+        offset: u32,
+        total_bytes: u32,
+        data_base64: String,
+    },
+    DropImage {
+        session_id: String,
+        turn_id: String,
+        image_id: String,
+    },
+    SendWithImages {
+        mode: Option<AgentMode>,
+        session_id: String,
+        turn_id: String,
+        role: ModelRole,
+        prompt: String,
+        image_ids: Vec<String>,
+    },
+    Send {
+        mode: Option<AgentMode>,
+        session_id: String,
+        turn_id: String,
+        role: ModelRole,
+        prompt: String,
+    },
+    Cancel {
+        session_id: String,
+        task_id: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Workspace {
+    pub cli: Option<crate::BackendCapabilities>,
+    pub workspace_id: u32,
+    pub name: String,
+    pub root_path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ChatSession {
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+    pub cli: Option<bool>,
+    #[serde(default)]
+    pub planner: Option<bool>,
+    pub mode: Option<AgentMode>,
+    pub workspace_id: Option<u32>,
+    pub session_id: String,
+    pub label: String,
+    pub after: WireU64,
+    pub model: Option<ModelRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SearchHit {
+    pub session_id: String,
+    /// Zero identifies a title hit. Body hits use one-based turn numbers.
+    pub turn_no: u32,
+    pub title: String,
+    /// Plain text. U+0002 / U+0003 surround matches, never interpret as HTML.
+    pub snippet: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct GitBranch {
+    pub name: String,
+    pub remote: bool,
+    pub current: bool,
+    pub upstream: Option<String>,
+    pub ahead: Option<u32>,
+    pub behind: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct GitRemote {
+    pub name: String,
+    pub url: String,
+    pub push_url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct GitCommit {
+    pub hash: String,
+    pub subject: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TurnWorktree {
+    pub turn_id: String,
+    pub path: String,
+    pub branch: String,
+    pub base_commit: String,
+    /// Identity check at page load. None for older records not checked on this read.
+    pub verified: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FileChange {
+    pub turn_id: String,
+    pub number: u32,
+    pub path: String,
+    pub diff: HistoryArtifact,
+    pub undone: bool,
+}
+
+/// A comparison with the last confirmed native edit, not a Git status or approval.
+#[derive(Serialize, Deserialize)]
+pub struct WorktreeFileCheck {
+    pub path: String,
+    pub matches: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RemoteModel {
+    pub input_token_limit: Option<u32>,
+    pub model_id: String,
+    pub display_name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UsageEntry {
+    pub sequence: WireU64,
+    pub turn_no: u32,
+    pub usage: Usage,
+    /// Local observations only, never a provider cache miss explanation.
+    pub prefix_changes: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UsageAmount {
+    pub currency: String,
+    pub confidence: crate::Confidence,
+    pub request_count: WireU64,
+    pub amount: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UsageAmounts {
+    pub subtotals: Vec<UsageAmount>,
+    pub unknown_requests: WireU64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionUsageTotals {
+    pub request_count: WireU64,
+    pub input_tokens: Option<WireU64>,
+    pub output_tokens: Option<WireU64>,
+    pub reasoning_tokens: Option<WireU64>,
+    pub cache_read_tokens: Option<WireU64>,
+    pub cache_write_tokens: Option<WireU64>,
+    pub uncached_tokens: Option<WireU64>,
+    pub original: UsageAmounts,
+    pub display: UsageAmounts,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum DesktopReply {
+    McpServers {
+        servers: Vec<McpServer>,
+    },
+    McpApproval {
+        request_id: String,
+        server: McpServer,
+        digest: String,
+        risk: String,
+        expires_at_ms: WireU64,
+    },
+    PromptTemplates {
+        templates: Vec<PromptTemplate>,
+    },
+    GitApproval {
+        request_id: String,
+        operation: String,
+        target: String,
+        arguments: Vec<String>,
+        impact: String,
+        risk: String,
+        expires_at_ms: WireU64,
+        commits: Vec<GitCommit>,
+    },
+    GitResult {
+        operation: String,
+        head: String,
+        compare_url: Option<String>,
+    },
+    GitBranches {
+        branches: Vec<GitBranch>,
+    },
+    GitRemotes {
+        remotes: Vec<GitRemote>,
+    },
+    WorktreeSummary {
+        session_id: String,
+        turn_id: String,
+        branch: String,
+        base_commit: String,
+        head: String,
+        commits: Vec<GitCommit>,
+        files_changed: u32,
+        insertions: u32,
+        deletions: u32,
+        untracked: u32,
+        dirty: bool,
+        can_fast_forward: bool,
+    },
+    ImageProgress {
+        next_offset: u32,
+    },
+    SearchResults {
+        results: Vec<SearchHit>,
+    },
+    /// Concatenate in cursor order. A successful last page closes the document.
+    Exported {
+        content: String,
+        next_after: Option<u32>,
+        through: u32,
+    },
+    ServerInfo {
+        version: String,
+        executable: String,
+        pid: u32,
+    },
+    ShutdownBusy {
+        active_tasks: u32,
+    },
+    Sessions {
+        sessions: Vec<ChatSession>,
+        workspaces: Option<Vec<Workspace>>,
+        next_before: Option<u32>,
+        settings: DesktopSettings,
+    },
+    WorkspaceAdded {
+        workspace: Workspace,
+    },
+    WorkspaceStatus {
+        branch: Option<String>,
+        /// True only for standalone, non-Git project directories.
+        direct: Option<bool>,
+    },
+    Created {
+        session: ChatSession,
+    },
+    Settings {
+        settings: DesktopSettings,
+    },
+    ProviderStatus {
+        status: u32,
+    },
+    Models {
+        models: Vec<RemoteModel>,
+    },
+    ArtifactPage {
+        text: String,
+        next_offset: Option<u32>,
+    },
+    TerminalPage {
+        /// Exclusive byte offset published at read time. Absent on older servers.
+        published: Option<WireU64>,
+        text: String,
+        next: WireU64,
+        dropped: WireU64,
+        more: bool,
+    },
+    NoTerminal {},
+    UsagePage {
+        session_id: String,
+        records: Vec<UsageEntry>,
+        next_before_sequence: Option<WireU64>,
+    },
+    UsageTotals {
+        session_id: String,
+        totals: Box<SessionUsageTotals>,
+    },
+    Changes {
+        files: Vec<FileChange>,
+        next_before: Option<u32>,
+        /// Recorded bindings for the turns on this page.
+        worktrees: Option<Vec<TurnWorktree>>,
+    },
+    WorktreeCheck {
+        session_id: String,
+        number: u32,
+        worktree: TurnWorktree,
+        files: Vec<WorktreeFileCheck>,
+    },
+    Trimmed {
+        count: u32,
+    },
+    Accepted {},
+}

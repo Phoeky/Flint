@@ -1,0 +1,524 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flint/generated/protocol.dart';
+import 'package:flint/ipc/session_feed.dart';
+import 'package:flint/ui/composer.dart';
+import 'package:flint/ui/shell.dart';
+import 'package:flint/ui/tokens.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+// Transparent 1x1 PNG. No system clipboard, file picker or pipe is used.
+final _png = Uint8List.fromList([
+  137,
+  80,
+  78,
+  71,
+  13,
+  10,
+  26,
+  10,
+  0,
+  0,
+  0,
+  13,
+  73,
+  72,
+  68,
+  82,
+  0,
+  0,
+  0,
+  1,
+  0,
+  0,
+  0,
+  1,
+  8,
+  6,
+  0,
+  0,
+  0,
+  31,
+  21,
+  196,
+  137,
+  0,
+  0,
+  0,
+  10,
+  73,
+  68,
+  65,
+  84,
+  120,
+  156,
+  99,
+  0,
+  1,
+  0,
+  0,
+  5,
+  0,
+  1,
+  13,
+  10,
+  45,
+  180,
+  0,
+  0,
+  0,
+  0,
+  73,
+  69,
+  78,
+  68,
+  174,
+  66,
+  96,
+  130,
+]);
+
+class _ImageFile extends Fake implements File {
+  final handle = _ImageHandle();
+
+  @override
+  Future<RandomAccessFile> open({FileMode mode = FileMode.read}) async {
+    expect(mode, FileMode.read);
+    return handle;
+  }
+}
+
+class _ImageHandle extends Fake implements RandomAccessFile {
+  bool closed = false;
+  int size = _png.length;
+  int reads = 0;
+
+  @override
+  Future<int> length() async => size;
+
+  @override
+  Future<Uint8List> read(int count) async {
+    expect(count, lessThanOrEqualTo(kMaxVisionImageBytes + 1));
+    reads++;
+    return _png;
+  }
+
+  @override
+  Future<void> close() async => closed = true;
+}
+
+class _Clipboard {
+  String? text = '同一剪贴板的文字';
+  Object? image = {'bytes': _png, 'mime': 'image/png'};
+  int probes = 0;
+  int textReads = 0;
+  final commands = <DesktopCommand>[];
+
+  Future<void> mount(WidgetTester tester) async {
+    const window = MethodChannel('flint/window');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(window, (call) async {
+      if (call.method != 'readClipboardImage') return null;
+      probes++;
+      if (image case final PlatformException error) throw error;
+      return image;
+    });
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.hasStrings') return {'value': text != null};
+      if (call.method == 'Clipboard.getData') {
+        textReads++;
+        return text == null ? null : {'text': text};
+      }
+      return null;
+    });
+    await tester.binding.setSurfaceSize(const Size(1280, 820));
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(window, null);
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+      return tester.binding.setSurfaceSize(null);
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildFlintTheme(Brightness.light),
+        home: FlintShell(
+          dark: false,
+          onToggleTheme: () {},
+          feedFactory: (meta) {
+            final feed = SessionFeed(
+              '',
+              SessionCursor(sessionId: meta.sessionId),
+            );
+            unawaited(feed.close());
+            return feed;
+          },
+          command: (cmd) async {
+            commands.add(cmd);
+            return switch (cmd) {
+              DesktopCommandSessions() => DesktopReplySessions(
+                settings: const DesktopSettings(
+                  providers: [],
+                  models: [],
+                  routing: RoleRouting(),
+                  leftWidth: 248,
+                  rightWidth: 340,
+                ),
+                sessions: [
+                  ChatSession(
+                    sessionId: 'a',
+                    label: '图片会话',
+                    after: WireU64('0'),
+                  ),
+                  ChatSession(
+                    sessionId: 'b',
+                    label: '另一会话',
+                    after: WireU64('0'),
+                  ),
+                  ChatSession(
+                    sessionId: 'c',
+                    label: '命令会话',
+                    after: WireU64('0'),
+                    cli: true,
+                  ),
+                ],
+              ),
+              DesktopCommandUploadImage(:final offset, :final dataBase64) =>
+                DesktopReplyImageProgress(
+                  nextOffset: offset + base64Decode(dataBase64).length,
+                ),
+              _ => const DesktopReplyAccepted(),
+            };
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _select(tester, '图片会话');
+  }
+}
+
+FlintComposer _composer(WidgetTester tester) =>
+    tester.widget<FlintComposer>(find.byType(FlintComposer));
+
+final _field = find.descendant(
+  of: find.byType(FlintComposer),
+  matching: find.byType(TextField),
+);
+
+Future<void> _select(WidgetTester tester, String label) async {
+  await tester.tap(find.text(label));
+  await tester.pumpAndSettle();
+  await tester.tap(_field);
+  await tester.pump();
+}
+
+Future<void> _ctrl(WidgetTester tester, LogicalKeyboardKey key) async {
+  await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+  await tester.sendKeyEvent(key);
+  await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _menuPaste(WidgetTester tester) async {
+  await tester.tap(
+    _field,
+    buttons: kSecondaryMouseButton,
+    kind: PointerDeviceKind.mouse,
+  );
+  await tester.pumpAndSettle();
+  expect(find.text('Paste'), findsOneWidget);
+  await tester.tap(find.text('Paste'));
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  final windows = TargetPlatformVariant.only(TargetPlatform.windows);
+  testWidgets(
+    'Ctrl+V attaches once, preserves selection and sends exactly that PNG',
+    (tester) async {
+      final clip = _Clipboard();
+      await clip.mount(tester);
+      final controller = _composer(tester).controller;
+      const before = TextEditingValue(
+        text: '检查截图',
+        selection: TextSelection(baseOffset: 2, extentOffset: 4),
+      );
+      controller.value = before;
+      await tester.pump();
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+      expect(clip.probes, 1);
+      expect(clip.textReads, 0);
+      expect(controller.value, before);
+      final image = _composer(tester).attachedImages.single;
+      expect(image.bytes, _png);
+      expect(image.mimeType, 'image/png');
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      final upload = clip.commands
+          .whereType<DesktopCommandUploadImage>()
+          .single;
+      expect(base64Decode(upload.dataBase64), _png);
+      final send = clip.commands
+          .whereType<DesktopCommandSendWithImages>()
+          .single;
+      expect(send.imageIds, [image.id]);
+      expect(send.prompt, before.text);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'no image delegates once to Flutter selection replacement and undo',
+    (tester) async {
+      final clip = _Clipboard()
+        ..image = null
+        ..text = '新';
+      await clip.mount(tester);
+      await tester.enterText(_field, '原文字');
+      final controller = _composer(tester).controller;
+      controller.selection = const TextSelection(
+        baseOffset: 2,
+        extentOffset: 1,
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+      expect(clip.probes, 1);
+      expect(clip.textReads, 1);
+      expect(controller.text, '原新字');
+      expect(controller.selection, const TextSelection.collapsed(offset: 2));
+      await tester.pump(const Duration(milliseconds: 600));
+      await _ctrl(tester, LogicalKeyboardKey.keyZ);
+      expect(controller.text, '原文字');
+      expect(_composer(tester).attachedImages, isEmpty);
+    },
+    variant: windows,
+  );
+
+  testWidgets('Windows menu offers paste even for an image-only clipboard', (
+    tester,
+  ) async {
+    final clip = _Clipboard()..text = null;
+    await clip.mount(tester);
+    await _menuPaste(tester);
+    expect(clip.probes, 1);
+    expect(clip.textReads, 0);
+    expect(_composer(tester).attachedImages.single.bytes, _png);
+  }, variant: windows);
+
+  testWidgets('Windows menu handles mixed data and text-only paste once', (
+    tester,
+  ) async {
+    final clip = _Clipboard();
+    await clip.mount(tester);
+    await _menuPaste(tester);
+    expect(clip.textReads, 0);
+    expect(_composer(tester).attachedImages.single.bytes, _png);
+    clip.image = null;
+    await _menuPaste(tester);
+    expect(clip.probes, 2);
+    expect(clip.textReads, 1);
+    expect(_composer(tester).controller.text, clip.text);
+  }, variant: windows);
+
+  testWidgets('file drops only read remaining slots and close each handle', (
+    tester,
+  ) async {
+    final clip = _Clipboard();
+    await clip.mount(tester);
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    final opened = <_ImageHandle>[];
+    clip.image = {
+      'paths': ['a.png', 'b.png', 'c.png', 'd.png'],
+    };
+    final handled = await IOOverrides.runZoned(
+      () => _composer(tester).onPasteImage!(),
+      createFile: (path) {
+        final file = _ImageFile();
+        opened.add(file.handle);
+        return file;
+      },
+    );
+    await tester.pumpAndSettle();
+    expect(handled, isTrue);
+    expect(opened, hasLength(3));
+    expect(opened.every((file) => file.closed && file.reads == 1), isTrue);
+    expect(_composer(tester).attachedImages.map((i) => i.name), [
+      '剪贴板图片.png',
+      'a.png',
+      'b.png',
+      'c.png',
+    ]);
+    expect(find.textContaining('超出部分已忽略'), findsOneWidget);
+  }, variant: windows);
+
+  testWidgets('oversized file drop closes without reading any bytes', (
+    tester,
+  ) async {
+    final clip = _Clipboard()
+      ..image = {
+        'paths': ['large.png'],
+      };
+    await clip.mount(tester);
+    final file = _ImageFile()..handle.size = kMaxVisionImageBytes + 1;
+    final handled = await IOOverrides.runZoned(
+      () => _composer(tester).onPasteImage!(),
+      createFile: (_) => file,
+    );
+    await tester.pumpAndSettle();
+    expect(handled, isTrue);
+    expect(file.handle.closed, isTrue);
+    expect(file.handle.reads, 0);
+    expect(_composer(tester).attachedImages, isEmpty);
+    expect(find.textContaining('10 MiB'), findsOneWidget);
+  }, variant: windows);
+
+  testWidgets(
+    'limits and native errors never leak companion text into the draft',
+    (tester) async {
+      final clip = _Clipboard();
+      await clip.mount(tester);
+      clip.image = {
+        'bytes': Uint8List(kMaxVisionImageBytes + 1)..setAll(0, _png),
+      };
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+      expect(find.textContaining('10 MiB'), findsOneWidget);
+      clip.image = PlatformException(code: 'clipboard_read');
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+      expect(find.textContaining('读取剪贴板图片失败'), findsOneWidget);
+      clip.image = PlatformException(code: 'clipboard_pixels');
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+      expect(find.textContaining('分辨率过高'), findsOneWidget);
+      clip.image = {'bytes': Uint8List(3)};
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+      expect(find.textContaining('图片格式无效'), findsOneWidget);
+      expect(_composer(tester).attachedImages, isEmpty);
+      clip.image = {'bytes': _png};
+      for (var i = 0; i <= kMaxVisionImagesPerTurn; i++) {
+        await _ctrl(tester, LogicalKeyboardKey.keyV);
+      }
+      expect(_composer(tester).attachedImages, hasLength(4));
+      expect(find.textContaining('单轮最多携带 4 张图片'), findsOneWidget);
+      expect(clip.textReads, 0);
+      clip.image = null;
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+      expect(_composer(tester).controller.text, clip.text);
+      clip.image = {'paths': <String>[]};
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+      expect(clip.textReads, 2);
+    },
+    variant: windows,
+  );
+
+  testWidgets('late text fallback never replaces an edited selection', (
+    tester,
+  ) async {
+    final pending = Completer<Object?>();
+    final clip = _Clipboard()..image = pending.future;
+    await clip.mount(tester);
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    await tester.enterText(_field, '继续输入');
+    pending.complete(null);
+    await tester.pumpAndSettle();
+    expect(clip.probes, 1);
+    expect(clip.textReads, 0);
+    expect(_composer(tester).controller.text, '继续输入');
+  }, variant: windows);
+
+  testWidgets('malformed replies are rejected and the next paste still works', (
+    tester,
+  ) async {
+    final clip = _Clipboard()..image = 1;
+    await clip.mount(tester);
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    expect(find.textContaining('图片格式无效'), findsOneWidget);
+    clip.image = {
+      'paths': [null, ''],
+    };
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    expect(find.textContaining('图片路径无效'), findsOneWidget);
+    expect(clip.textReads, 0);
+    expect(_composer(tester).attachedImages, isEmpty);
+    clip.image = {'bytes': _png};
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    expect(_composer(tester).attachedImages.single.bytes, _png);
+    expect(find.textContaining('图片路径无效'), findsNothing);
+  }, variant: windows);
+
+  testWidgets('IME preedit stays intact and CLI pastes only text', (
+    tester,
+  ) async {
+    final clip = _Clipboard();
+    await clip.mount(tester);
+    const composing = TextEditingValue(
+      text: 'pin',
+      selection: TextSelection.collapsed(offset: 3),
+      composing: TextRange(start: 0, end: 3),
+    );
+    tester.testTextInput.updateEditingValue(composing);
+    await tester.pump();
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    expect(_composer(tester).controller.value, composing);
+    expect(clip.probes, 0);
+    await _select(tester, '命令会话');
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    expect(clip.probes, 0);
+    expect(clip.textReads, 1);
+    expect(_composer(tester).controller.text, clip.text);
+    expect(_composer(tester).attachedImages, isEmpty);
+  }, variant: windows);
+
+  testWidgets('leaving and returning cancels an old clipboard read', (
+    tester,
+  ) async {
+    final pending = Completer<Object?>();
+    final clip = _Clipboard()..image = pending.future;
+    await clip.mount(tester);
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    await _select(tester, '另一会话');
+    await _select(tester, '图片会话');
+    pending.complete({'bytes': _png});
+    await tester.pumpAndSettle();
+    expect(_composer(tester).attachedImages, isEmpty);
+    expect(clip.textReads, 0);
+    clip.image = {'bytes': _png};
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    expect(_composer(tester).attachedImages.single.bytes, _png);
+  }, variant: windows);
+
+  testWidgets('teardown suppresses a delayed clipboard error', (tester) async {
+    final pending = Completer<Object?>();
+    final clip = _Clipboard()..image = pending.future;
+    await clip.mount(tester);
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    await tester.pumpWidget(const SizedBox.shrink());
+    pending.completeError(PlatformException(code: 'clipboard_read'));
+    await tester.pumpAndSettle();
+    expect(clip.textReads, 0);
+    expect(tester.takeException(), isNull);
+  }, variant: windows);
+
+  for (final hasImage in [true, false]) {
+    testWidgets(
+      'in-flight paste is bounded and scoped to its session (image $hasImage)',
+      (tester) async {
+        final pending = Completer<Object?>();
+        final clip = _Clipboard()..image = pending.future;
+        await clip.mount(tester);
+        await _ctrl(tester, LogicalKeyboardKey.keyV);
+        await _ctrl(tester, LogicalKeyboardKey.keyV);
+        expect(clip.probes, 1);
+        await _select(tester, '另一会话');
+        pending.complete(hasImage ? {'bytes': _png} : null);
+        await tester.pumpAndSettle();
+        expect(_composer(tester).controller.text, isEmpty);
+        expect(_composer(tester).attachedImages, isEmpty);
+        expect(clip.textReads, 0);
+      },
+      variant: windows,
+    );
+  }
+}

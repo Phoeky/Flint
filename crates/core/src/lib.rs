@@ -1,0 +1,51 @@
+//! Native engine, tools and execution policy (Phase 2).
+
+mod accounting;
+mod conversation;
+mod http;
+pub mod mcp;
+mod native_tools;
+mod path_guard;
+mod permission;
+mod price_book;
+mod provider;
+mod sse;
+pub use conversation::{ModelCall, ToolConversation, ToolRound};
+mod stable_prefix;
+mod stop_hook;
+pub mod web_tools;
+
+pub use accounting::{
+    AccountingError, ChargeGroups, CostAggregate, CostConversion, CostSubtotal, PriceSnapshot,
+    SnapshotWrite, TurnBudget, UsageLedger, aggregate_costs, cache_write_pays_off,
+    calculate_cost_snapshot,
+};
+pub use http::{
+    ApiKey, ByokClient, ByokEventStream, CancellationToken, ChatMessage, ChatRequest, FetchedModel,
+    MessageRole, PreparedStep, chat_endpoint, decode_image_chunk, thinking_budget,
+};
+pub use native_tools::{
+    NativeToolCancellationToken, NativeToolContext, NativeToolError, NativeToolKind,
+    NativeToolResult, NativeTools,
+};
+pub use path_guard::{GitRootIdentity, lock_directories};
+pub use permission::{
+    OperationClass, PermissionAction, PermissionContext, PermissionDecision, PermissionOperation,
+    PermissionReason, evaluate_permission,
+};
+pub use price_book::{EffectivePrice, PriceBook, PriceBookError, PricePriority};
+pub use provider::{ByokError, ByokSseDecoder, ProviderEvent, ProviderFormat, StreamMetadata};
+pub use sse::{SseDecoder, SseError, SseFrame};
+pub use stable_prefix::{
+    PrefixChange, PrefixEntry, PrefixFingerprint, StablePrefixError, StablePrefixInput,
+};
+pub use stop_hook::{
+    BudgetReason, CheckCommand, CheckResult, HookLimits, HookOutcome, PinnedCli, PinnedVerifier,
+    ProcessCommandRunner, SandboxCheck, SandboxHook, StopHook, StopHookError, StopHookRunContext,
+    StopHookRunIdentity, StopHookRunner, redact_line,
+};
+pub use web_tools::{
+    BrowserInspectMode, BrowserInspectRequest, BrowserInspectResult, WebFetchRequest,
+    WebFetchResult, WebRedirect, WebToolContext, WebToolError, WebToolOutcome,
+    execute_browser_inspect, execute_web_fetch,
+};

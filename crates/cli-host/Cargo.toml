@@ -1,0 +1,21 @@
+[package]
+name = "flint-cli-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+portable-pty = "0.9.0"
+process-wrap = { version = "11.1.0", default-features = false, features = ["std", "creation-flags", "job-object", "kill-on-drop"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["fs", "term"] }
+process-wrap = { version = "11.1.0", default-features = false, features = ["std", "process-group", "kill-on-drop"] }
+
+[lints]
+workspace = true

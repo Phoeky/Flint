@@ -1,0 +1,741 @@
+//! Guard the existing prefix before permission evaluation. Missing directories
+//! become visible only after the snapshot and the durable effect intent.
+use super::*;
+use std::fmt::Write as _;
+
+const MAX_REPLACEMENTS: usize = 4096;
+
+pub(super) struct EditTarget {
+    pub(super) path: PathBuf,
+    ancestor: PathBuf,
+    _locks: Vec<File>,
+}
+
+// Retain the leaf and any newly created parent handles through the durable
+// journal commit. Existing ancestors remain pinned by EditTarget.
+pub(super) struct PublishedEdit {
+    pub(super) stamp: [u8; 32],
+    _leaf: File,
+    _parents: Vec<File>,
+}
+
+impl PublishedEdit {
+    fn new(file: File, id: [u8; 32], bytes: &[u8], parents: Vec<File>) -> Self {
+        Self {
+            stamp: undo::stamp(id, false, bytes),
+            _leaf: file,
+            _parents: parents,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_image(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.rewind()?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    file.sync_all()
+}
+
+impl NativeTools {
+    /// Resolve the exact plan target without creating directories or files.
+    /// This is a preview only. Every invocation acquires fresh guards.
+    pub fn resolve_edit_scope(&self, path: &Path) -> Result<PathBuf, NativeToolError> {
+        let _workspace = self.guard_workspace()?;
+        let edit = self
+            .edit_target(path)?
+            .ok_or(NativeToolError::InvalidInput(
+                "edit scope must be inside the workspace",
+            ))?;
+        if edit.missing_parent().is_none() {
+            match open_regular(File::options().read(true), &edit.path) {
+                Ok(file) => require_single_link(&file)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(edit.path)
+    }
+
+    pub(super) fn edit_target(&self, input: &Path) -> Result<Option<EditTarget>, NativeToolError> {
+        self.guarded_target(input, false)
+    }
+
+    // Permission evaluation canonicalizes plan entries. An unrelated entry
+    // that became a link must never extend the originally approved scope.
+    pub(super) fn plan_covers_edit(
+        &self,
+        context: &NativeToolContext<'_>,
+        target: &Path,
+    ) -> Result<bool, NativeToolError> {
+        if context.mode != AgentMode::Plan || !context.plan_approved {
+            return Ok(true);
+        }
+        let mut covered = false;
+        for scope in context.approved_plan_scope {
+            context.check_active()?;
+            let resolved =
+                self.guarded_target(scope, true)?
+                    .ok_or(NativeToolError::InvalidInput(
+                        "plan scope outside workspace",
+                    ))?;
+            covered |= target.starts_with(&resolved.path);
+        }
+        Ok(covered)
+    }
+
+    fn guarded_target(
+        &self,
+        input: &Path,
+        allow_directory: bool,
+    ) -> Result<Option<EditTarget>, NativeToolError> {
+        // Older native callers also pass ordinary absolute paths. Strip the
+        // admitted root lexically, before any IO on an untrusted path.
+        let relative = if input.is_absolute() {
+            let suffix = input.strip_prefix(&self.workspace_root).ok();
+            #[cfg(windows)]
+            let suffix = suffix.or_else(|| {
+                let root = self.workspace_root.to_str()?.strip_prefix(r"\\?\")?;
+                input.strip_prefix(root).ok()
+            });
+            let Some(relative) = suffix else {
+                return Ok(None);
+            };
+            relative
+        } else {
+            input
+        };
+        if allow_directory
+            && (relative == Path::new(".")
+                || (input.is_absolute() && relative.as_os_str().is_empty()))
+        {
+            return Ok(Some(EditTarget {
+                path: self.workspace_root.to_owned(),
+                ancestor: self.workspace_root.to_owned(),
+                _locks: self.guard_workspace()?,
+            }));
+        }
+        let path = self.checked_workspace_path(relative)?;
+        let mut probe = path.as_path();
+        let locks = loop {
+            match lock_parent(probe) {
+                Ok(guards) => break guards,
+                // A redirected parent is an out-of-workspace denial for native
+                // callers, even when Windows refuses to open it as a directory.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    probe = probe
+                        .parent()
+                        .filter(|p| *p != self.workspace_root)
+                        .ok_or(NativeToolError::TargetChanged)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let ancestor = probe.parent().ok_or(NativeToolError::TargetChanged)?;
+        if fs::canonicalize(ancestor)? != ancestor {
+            return Err(NativeToolError::TargetChanged);
+        }
+        match fs::symlink_metadata(probe) {
+            Ok(meta)
+                if probe != path
+                    || is_link(&meta)
+                    || !(meta.is_file() || allow_directory && meta.is_dir())
+                    || fs::canonicalize(probe)? != path =>
+            {
+                return Err(NativeToolError::TargetChanged);
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(Some(EditTarget {
+            ancestor: ancestor.to_owned(),
+            path,
+            _locks: locks,
+        }))
+    }
+
+    // Apply the same component rules to missing leaves and working directories.
+    // In particular, a drive-relative name must never replace the admitted root.
+    pub(super) fn checked_workspace_path(
+        &self,
+        relative: &Path,
+    ) -> Result<PathBuf, NativeToolError> {
+        let invalid = NativeToolError::InvalidInput("invalid workspace-relative path");
+        let text = relative
+            .to_str()
+            .ok_or(NativeToolError::InvalidInput("path must be UTF-8"))?;
+        if text.is_empty()
+            || text.len() > 4096
+            || text.ends_with(['/', '\\'])
+            || text.chars().any(char::is_control)
+            || text.contains([':', '*', '?', '"', '<', '>', '|'])
+        {
+            return Err(invalid);
+        }
+        let mut path = self.workspace_root.to_owned();
+        for part in relative.components() {
+            if part == Component::CurDir {
+                continue;
+            }
+            let Component::Normal(name) = part else {
+                return Err(invalid);
+            };
+            let name = name
+                .to_str()
+                .ok_or(NativeToolError::InvalidInput("invalid path component"))?;
+            let stem = name
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_uppercase();
+            if git_metadata(part.as_os_str())
+                || name.ends_with(['.', ' '])
+                || name.contains(['/', '\\'])
+                || name.encode_utf16().count() > 255
+                || matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                )
+                || ["COM", "LPT"].iter().any(|prefix| {
+                    stem.strip_prefix(prefix)
+                        .is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
+                })
+            {
+                return Err(invalid);
+            }
+            path.push(name);
+        }
+        if path == self.workspace_root
+            || !path.starts_with(&self.workspace_root)
+            || path.ancestors().take(257).count() > 256
+        {
+            return Err(invalid);
+        }
+        Ok(path)
+    }
+
+    /// Compatibility entry point for byte-oriented native callers.
+    pub fn write_file(
+        &mut self,
+        context: &NativeToolContext<'_>,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<NativeToolResult, NativeToolError> {
+        self.write_file_with_overwrite(context, path, bytes, true)
+    }
+
+    pub fn create_file(
+        &mut self,
+        context: &NativeToolContext<'_>,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<NativeToolResult, NativeToolError> {
+        self.write_file_with_overwrite(context, path, bytes, false)
+    }
+
+    pub fn write_file_with_overwrite(
+        &mut self,
+        context: &NativeToolContext<'_>,
+        path: &Path,
+        content: impl AsRef<[u8]>,
+        overwrite: bool,
+    ) -> Result<NativeToolResult, NativeToolError> {
+        let _workspace = self.guard_mutation(context)?;
+        let bytes = content.as_ref();
+        if bytes.len() as u64 > MAX_EDIT_BYTES {
+            return Err(NativeToolError::InvalidInput(
+                "native writes are limited to 16 MiB",
+            ));
+        }
+        let Some(edit) = self.edit_target(path)? else {
+            return Ok(NativeToolResult::Denied {
+                reason: PermissionReason::OutsideWorkspace,
+            });
+        };
+        let baseline = edit.capture(self)?;
+        if baseline.exists && !overwrite {
+            return Err(NativeToolError::InvalidInput(
+                "create_file target already exists",
+            ));
+        }
+        let mut identity = Vec::with_capacity(52);
+        identity.extend_from_slice(if overwrite {
+            b"write_file"
+        } else {
+            b"create_file"
+        });
+        identity.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        identity.extend_from_slice(blake3::hash(bytes).as_bytes());
+        self.write_captured(
+            context,
+            &edit,
+            baseline,
+            bytes,
+            NativeToolKind::WriteFile,
+            &identity,
+        )
+    }
+
+    /// Match exact UTF-8 substrings, without newline conversion or partial edits.
+    pub fn replace_in_file(
+        &mut self,
+        context: &NativeToolContext<'_>,
+        path: &Path,
+        old_text: &str,
+        new_text: &str,
+        expected_replacements: Option<usize>,
+    ) -> Result<NativeToolResult, NativeToolError> {
+        let _workspace = self.guard_mutation(context)?;
+        let expected = expected_replacements.unwrap_or(1);
+        if !(1..=MAX_REPLACEMENTS).contains(&expected)
+            || old_text.is_empty()
+            || old_text.len().max(new_text.len()) as u64 > MAX_EDIT_BYTES
+        {
+            return Err(NativeToolError::InvalidInput(
+                "expected nonempty old_text, 1..=4096 replacements and at most 16 MiB per input",
+            ));
+        }
+        let Some(edit) = self.edit_target(path)? else {
+            return Ok(NativeToolResult::Denied {
+                reason: PermissionReason::OutsideWorkspace,
+            });
+        };
+        let baseline = edit.capture(self)?;
+        if !baseline.exists {
+            return Err(NativeToolError::InvalidInput(
+                "replace_in_file requires an existing file",
+            ));
+        }
+        let original = std::str::from_utf8(&baseline.bytes)
+            .map_err(|_| NativeToolError::InvalidInput("replace_in_file target is not UTF-8"))?;
+        let count = original.matches(old_text).count();
+        context.check_active()?;
+        if count != expected {
+            return Err(NativeToolError::PatchMismatch(mismatch(
+                context, original, old_text, expected, count,
+            )?));
+        }
+        let retained = original.len() - count * old_text.len();
+        if new_text.len() > (MAX_EDIT_BYTES as usize - retained) / count {
+            return Err(NativeToolError::InvalidInput(
+                "replacement would exceed 16 MiB",
+            ));
+        }
+        let updated = original.replace(old_text, new_text);
+        let (added, removed) = hunk_sizes(original, &updated);
+        let mut identity = blake3::Hasher::new();
+        identity.update(&(expected as u64).to_le_bytes());
+        identity.update(blake3::hash(old_text.as_bytes()).as_bytes());
+        identity.update(blake3::hash(new_text.as_bytes()).as_bytes());
+        let result = self.write_captured(
+            context,
+            &edit,
+            baseline,
+            updated.as_bytes(),
+            NativeToolKind::ReplaceInFile,
+            identity.finalize().as_bytes(),
+        )?;
+        if let NativeToolResult::Completed { snapshot_id, .. } = result {
+            let relative = edit
+                .path
+                .strip_prefix(&self.workspace_root)
+                .map_err(|_| NativeToolError::TargetChanged)?;
+            return Ok(NativeToolResult::Completed {
+                output: format!(
+                    "Replaced {count} occurrence(s) in {} (+{added} -{removed})",
+                    relative.to_string_lossy().replace('\\', "/")
+                ),
+                snapshot_id,
+            });
+        }
+        Ok(result)
+    }
+}
+
+// Match the journal's single unified hunk, including unterminated last lines.
+fn hunk_sizes(before: &str, after: &str) -> (usize, usize) {
+    let prefix: usize = before
+        .split_inclusive('\n')
+        .zip(after.split_inclusive('\n'))
+        .take_while(|(a, b)| a == b)
+        .map(|(line, _)| line.len())
+        .sum();
+    let (left, right) = (&before[prefix..], &after[prefix..]);
+    let suffix: usize = left
+        .split_inclusive('\n')
+        .rev()
+        .zip(right.split_inclusive('\n').rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(line, _)| line.len())
+        .sum();
+    let changed = |text: &str| text[..text.len() - suffix].split_inclusive('\n').count();
+    (changed(right), changed(left))
+}
+
+fn mismatch(
+    context: &NativeToolContext<'_>,
+    text: &str,
+    old: &str,
+    expected: usize,
+    count: usize,
+) -> Result<String, NativeToolError> {
+    if count == 0 {
+        let lines = text.lines().count();
+        let hint = if (old.contains("\r\n") || text.contains("\r\n"))
+            && text
+                .replace("\r\n", "\n")
+                .contains(&old.replace("\r\n", "\n"))
+        {
+            " Check CRLF/LF line endings. The text matches after normalization."
+        } else {
+            ""
+        };
+        return Ok(format!(
+            "old_text not found (0 matches, expected {expected}, file has {lines} lines).{hint}"
+        ));
+    }
+    let mut message = format!("expected {expected} replacements, found {count} matches on lines ");
+    let (mut previous, mut line) = (0, 1_usize);
+    // Dense inputs can have millions of matches. Keep exact positions with
+    // multiplicities and inclusive ranges instead of allocating per match.
+    let mut run = None;
+    let mut emit = |(first, last, copies): (usize, usize, usize)| {
+        if !message.ends_with(' ') {
+            message.push_str(", ");
+        }
+        if copies > 1 {
+            write!(message, "{first} (x{copies})")
+        } else if first != last {
+            write!(message, "{first}-{last}")
+        } else {
+            write!(message, "{first}")
+        }
+        .expect("writing to a String cannot fail");
+    };
+    for (index, (start, _)) in text.match_indices(old).enumerate() {
+        if index.is_multiple_of(4096) {
+            context.check_active()?;
+        }
+        line += text[previous..start]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count();
+        previous = start;
+        if let Some((first, last, copies)) = run {
+            if count > MAX_REPLACEMENTS {
+                if line == first {
+                    run = Some((first, last, copies + 1));
+                    continue;
+                }
+                if copies == 1 && line == last + 1 {
+                    run = Some((first, line, 1));
+                    continue;
+                }
+            }
+            emit((first, last, copies));
+        }
+        run = Some((line, line, 1));
+    }
+    if let Some(last) = run {
+        emit(last);
+    }
+    Ok(message)
+}
+
+impl EditTarget {
+    fn missing_parent(&self) -> Option<&Path> {
+        self.path
+            .parent()?
+            .ancestors()
+            .find(|path| path.parent() == Some(&self.ancestor))
+    }
+
+    pub(super) fn bind_parent(&self, material: &mut Vec<u8>) -> Result<(), NativeToolError> {
+        // A grant for a missing leaf must not follow a newly substituted parent.
+        #[cfg(windows)]
+        let file = self._locks.last().ok_or(NativeToolError::TargetChanged)?;
+        #[cfg(not(windows))]
+        let file = &File::open(&self.ancestor)?;
+        material.extend_from_slice(&file_identity(file)?);
+        material.extend_from_slice(self.ancestor.as_os_str().as_encoded_bytes());
+        Ok(())
+    }
+
+    pub(super) fn capture(&self, tools: &NativeTools) -> Result<FileState, NativeToolError> {
+        if self.missing_parent().is_some() {
+            Ok(FileState::default())
+        } else {
+            tools.capture_file(&self.path)
+        }
+    }
+
+    pub(super) fn verify(
+        &self,
+        tools: &NativeTools,
+        baseline: &FileState,
+    ) -> Result<Option<File>, NativeToolError> {
+        #[cfg(windows)]
+        if baseline.exists {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            // Capture used open_regular. Upgrade to exclusive sharing and
+            // verify the new handle against that capture before using a grant.
+            let mut file = File::options()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || is_link(&meta) {
+                return Err(NativeToolError::TargetChanged);
+            }
+            verify_edit_handle(&mut file, baseline)?;
+            return Ok(Some(file));
+        }
+        if let Some(missing) = self.missing_parent() {
+            match fs::symlink_metadata(missing) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err(NativeToolError::TargetChanged),
+            }
+        } else {
+            tools.verify_current_file(&self.path, baseline)?;
+        }
+        Ok(None)
+    }
+
+    fn create_parents(
+        &self,
+        context: &NativeToolContext<'_>,
+    ) -> Result<Vec<File>, NativeToolError> {
+        let parent = self.path.parent().ok_or(NativeToolError::TargetChanged)?;
+        #[cfg(not(windows))]
+        let mut current = self.ancestor.to_owned();
+        let mut guards = Vec::new();
+        for part in parent
+            .strip_prefix(&self.ancestor)
+            .map_err(|_| NativeToolError::TargetChanged)?
+            .components()
+        {
+            context.check_active()?;
+            #[cfg(windows)]
+            {
+                // Create exactly one component relative to the pinned parent.
+                // Keep the creation handle, with no create/reopen interval.
+                let parent = guards
+                    .last()
+                    .or_else(|| self._locks.last())
+                    .ok_or(NativeToolError::TargetChanged)?;
+                let name = part
+                    .as_os_str()
+                    .to_str()
+                    .ok_or(NativeToolError::TargetChanged)?;
+                let directory = arcforge_platform_fs::create_stage_directory(parent, name)?;
+                let meta = directory.metadata()?;
+                if !meta.is_dir() || is_link(&meta) {
+                    return Err(NativeToolError::TargetChanged);
+                }
+                guards.push(directory);
+            }
+            #[cfg(not(windows))]
+            {
+                current.push(part);
+                fs::create_dir(&current)?;
+                guards = lock_directories(&current)?;
+            }
+        }
+        Ok(guards)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn publish(
+        &self,
+        context: &NativeToolContext<'_>,
+        baseline: &FileState,
+        bytes: &[u8],
+        locked: Option<File>,
+    ) -> Result<PublishedEdit, NativeToolError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        };
+
+        if baseline.exists {
+            let mut file = locked.ok_or(NativeToolError::TargetChanged)?;
+            let id = baseline.identity.ok_or(NativeToolError::TargetChanged)?;
+            require_single_link(&file)?;
+            context.check_active()?;
+            // A rename over this exclusive handle is forbidden on Windows.
+            // Never unlock and look up the destination again. Existing files
+            // retain their identity and ACL, and no reader sees partial bytes.
+            if let Err(error) = write_image(&mut file, bytes) {
+                write_image(&mut file, &baseline.bytes).map_err(|restore| {
+                    io::Error::other(format!(
+                        "edit failed ({error}), rollback failed ({restore})"
+                    ))
+                })?;
+                return Err(error.into());
+            }
+            require_single_link(&file)?;
+            return Ok(PublishedEdit::new(file, id, bytes, Vec::new()));
+        }
+
+        let parents = self.create_parents(context)?;
+        let parent = parents
+            .last()
+            .or_else(|| self._locks.last())
+            .ok_or(NativeToolError::TargetChanged)?;
+        let name = self
+            .path
+            .file_name()
+            .ok_or(NativeToolError::TargetChanged)?;
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| io::Error::other("edit nonce unavailable"))?;
+        let stage = self
+            .path
+            .with_file_name(format!(".flint-{:032x}.tmp", u128::from_le_bytes(random)));
+        // The staged file stays pinned. Both no-clobber publication and
+        // failure cleanup use this handle without reopening its temporary name.
+        let mut file = open_regular(
+            OpenOptions::new()
+                .create_new(true)
+                .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE),
+            &stage,
+        )?;
+        let publish = (|| -> Result<_, NativeToolError> {
+            for chunk in bytes.chunks(256 * 1024) {
+                context.check_active()?;
+                file.write_all(chunk)?;
+            }
+            file.sync_all()?;
+            require_single_link(&file)?;
+            let id = file_identity(&file)?;
+            context.check_active()?;
+            arcforge_platform_fs::publish_open_file(&file, parent, name)?;
+            Ok(id)
+        })();
+        let id = match publish {
+            Ok(id) => id,
+            Err(error) => {
+                arcforge_platform_fs::discard_open_file(&file)?;
+                return Err(error);
+            }
+        };
+        require_single_link(&file)?;
+        if !same_file_path(&self.path, &file)? {
+            return Err(NativeToolError::TargetChanged);
+        }
+        Ok(PublishedEdit::new(file, id, bytes, parents))
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn publish(
+        &self,
+        context: &NativeToolContext<'_>,
+        baseline: &FileState,
+        bytes: &[u8],
+        _locked: Option<File>,
+    ) -> Result<PublishedEdit, NativeToolError> {
+        let parents = self.create_parents(context)?;
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| io::Error::other("edit nonce unavailable"))?;
+        let stage = self
+            .path
+            .with_file_name(format!(".flint-{:032x}.tmp", u128::from_le_bytes(random)));
+        let mut file = open_regular(OpenOptions::new().create_new(true).write(true), &stage)?;
+        let id = file_identity(&file)?;
+        let prepared = (|| -> Result<(), NativeToolError> {
+            for chunk in bytes.chunks(256 * 1024) {
+                context.check_active()?;
+                file.write_all(chunk)?;
+            }
+            if let Some(metadata) = &baseline.metadata {
+                file.set_permissions(metadata.permissions())?;
+            }
+            file.sync_all()?;
+            require_single_link(&file)?;
+            if !same_file_path(&stage, &file)? {
+                return Err(NativeToolError::TargetChanged);
+            }
+            if baseline.exists {
+                // Demand the same access as the original guarded in-place
+                // writer. A writable directory alone does not grant edits.
+                let mut target = open_regular(File::options().read(true).write(true), &self.path)?;
+                verify_edit_handle(&mut target, baseline)?;
+                if !same_file_path(&self.path, &target)? {
+                    return Err(NativeToolError::TargetChanged);
+                }
+            }
+            context.check_active()
+        })();
+        let published = prepared.and_then(|()| {
+            if baseline.exists {
+                fs::rename(&stage, &self.path)?;
+            } else {
+                // Linking publishes the entire synced file and atomically
+                // refuses an existing name, including a racing symlink.
+                fs::hard_link(&stage, &self.path)?;
+            }
+            Ok(())
+        });
+        if !baseline.exists || published.is_err() {
+            remove_stage(&stage, id)?;
+        }
+        published?;
+        let installed = open_regular(File::options().read(true), &self.path)?;
+        require_single_link(&installed)?;
+        if file_identity(&installed)? != id || !same_file_path(&self.path, &installed)? {
+            return Err(NativeToolError::TargetChanged);
+        }
+        Ok(PublishedEdit::new(installed, id, bytes, parents))
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_stage(stage: &Path, id: [u8; 32]) -> Result<(), NativeToolError> {
+    let file = open_regular(File::options().read(true), stage)?;
+    if file_identity(&file)? != id {
+        return Err(NativeToolError::TargetChanged);
+    }
+    fs::remove_file(stage)?;
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn edit_and_shell_publication_preserves_a_competing_create()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("work");
+    fs::create_dir(&root)?;
+    let tools = NativeTools::open(&root, History::open(&temp.path().join("store"))?)?;
+    let context = NativeToolContext {
+        session_id: "session",
+        task_id: "task",
+        turn_id: "turn",
+        call_id: "create",
+        mode: AgentMode::SandboxAuto,
+        plan_approved: false,
+        approved_plan_scope: &[],
+        can_intercept_effects: true,
+        approval_request_id: None,
+        now_ms: 100,
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation: NativeToolCancellationToken::default(),
+    };
+    // Exercise the publication primitive at the exact boundary after
+    // preflight. The race does not depend on thread scheduling.
+    let edit = tools
+        .edit_target(Path::new("new.txt"))?
+        .ok_or("missing target")?;
+    let state = edit.capture(&tools)?;
+    let guard = edit.verify(&tools, &state)?;
+    fs::write(&edit.path, b"competing")?;
+    assert!(edit.publish(&context, &state, b"requested", guard).is_err());
+    assert_eq!(fs::read(&edit.path)?, b"competing");
+    assert_eq!(fs::read_dir(&root)?.count(), 1);
+    Ok(())
+}

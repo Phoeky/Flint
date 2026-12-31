@@ -1,0 +1,710 @@
+use crate::PriceSnapshot;
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PricePriority {
+    /// Shared price data applies unless a user override is valid at the request time.
+    Community,
+    /// A user-entered rate takes precedence over any community rate in its validity window.
+    UserOverride,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectivePrice {
+    pub provider: String,
+    pub model: String,
+    pub priority: PricePriority,
+    pub effective_from_ms: u64,
+    pub effective_until_ms: Option<u64>,
+    pub prices: PriceSnapshot,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PriceBookError {
+    #[error("price book identity field must not be empty: {0}")]
+    EmptyField(&'static str),
+    #[error("price validity window must end after it starts")]
+    InvalidWindow,
+    #[error("price entries with the same provider, model, priority and start are ambiguous")]
+    AmbiguousEntry,
+}
+
+#[derive(Debug, Default)]
+pub struct PriceBook {
+    entries: Vec<EffectivePrice>,
+}
+
+impl PriceBook {
+    fn normalize_model(model: &str) -> String {
+        let lower = model.trim().to_ascii_lowercase();
+        for prefix in [
+            "openai/",
+            "anthropic/",
+            "google/",
+            "deepseek/",
+            "qwen/",
+            "alibaba/",
+            "zhipu/",
+            "zai/",
+            "moonshot/",
+            "x-ai/",
+            "xai/",
+        ] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                return rest.to_string();
+            }
+        }
+        lower
+    }
+
+    /// Default context window (tokens) when the user has not set an explicit limit.
+    pub fn default_context_limit(model: &str) -> Option<u32> {
+        let key = Self::normalize_model(model);
+        // Match the family, its minor versions and named variants, never
+        // a longer major version such as gpt-60 for gpt-6.
+        let family = |name: &str| {
+            key.strip_prefix(name).is_some_and(|suffix| {
+                suffix.is_empty()
+                    || suffix.strip_prefix('-').is_some_and(|s| !s.is_empty())
+                    || suffix
+                        .strip_prefix('.')
+                        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        };
+        let limit = match key.as_str() {
+            m if family("deepseek-v4")
+                || m == "deepseek-flash"
+                || m.starts_with("gemini-4-")
+                || m == "gemini-helium"
+                || m.starts_with("gemini-3.8-")
+                || m.starts_with("gemini-2.5-")
+                || m.starts_with("qwen3.5-")
+                || family("gpt-6")
+                || family("gpt-4.1") =>
+            {
+                1_000_000
+            }
+            _ if family("gpt-5") => 400_000,
+            m if family("kimi-k3") || m.starts_with("kimi-k2.") || family("grok-4") => 256_000,
+            m if m.starts_with("claude-") || family("glm-5") || m == "o3" || m == "o4-mini" => {
+                200_000
+            }
+            m if family("gpt-4o")
+                || m == "deepseek-chat"
+                || m == "deepseek-reasoner"
+                || m == "qwen-plus"
+                || m == "qwen-turbo"
+                || m == "qwen-max" =>
+            {
+                128_000
+            }
+            _ => return None,
+        };
+        Some(limit)
+    }
+
+    /// Static reference rates, USD per million text tokens. Normalizes known
+    /// upstream vendor prefixes (e.g. `openai/gpt-6.3-astra`) before exact ID lookup.
+    pub fn reference(model: &str) -> Option<PriceSnapshot> {
+        let key = Self::normalize_model(model);
+        let (input, output, read, write) = match key.as_str() {
+            "gpt-4o" | "gpt-4o-2024-08-06" | "gpt-4o-2024-11-20" => {
+                ("2.5", "10", Some("1.25"), None)
+            }
+            "gpt-4o-mini" | "gpt-4o-mini-2024-07-18" => ("0.15", "0.6", Some("0.075"), None),
+            "gpt-4.1" | "gpt-4.1-2025-04-14" | "o3" => ("2", "8", Some("0.5"), None),
+            "gpt-4.1-mini" | "gpt-4.1-mini-2025-04-14" => ("0.4", "1.6", Some("0.1"), None),
+            "gpt-4.1-nano" | "gpt-4.1-nano-2025-04-14" => ("0.1", "0.4", Some("0.025"), None),
+            "o4-mini" => ("1.1", "4.4", Some("0.275"), None),
+            "gpt-5" | "gpt-5-codex" | "gpt-5.1" | "gpt-5.1-codex" => {
+                ("1.25", "10", Some("0.125"), None)
+            }
+            "gpt-5-mini" => ("0.25", "2", Some("0.025"), None),
+            "gpt-5-nano" => ("0.05", "0.4", Some("0.005"), None),
+            "gpt-5.2" | "gpt-5.2-codex" | "gpt-5.3-codex" | "gpt-5.4" => {
+                ("1.75", "14", Some("0.175"), None)
+            }
+            "gpt-5.5" | "gpt-5.6-sol" => ("5", "30", Some("0.5"), None),
+            "gpt-6-luna" => ("0.1", "0.5", Some("0.01"), None),
+            "gpt-6.1-terra" => ("1", "5", Some("0.05"), None),
+            "gpt-6.1-sol" | "gpt-6.2-sol" => ("2", "10", Some("0.1"), None),
+            "gpt-6-astra" => ("10", "50", Some("1"), None),
+            "gpt-6.2-astra" | "gpt-6.3-astra" => ("8", "40", Some("0.4"), None),
+            "claude-sonnet-4-20250514"
+            | "claude-sonnet-4-5"
+            | "claude-sonnet-4-5-20250929"
+            | "claude-sonnet-4-6"
+            | "claude-3-7-sonnet-20250219"
+            | "claude-3-5-sonnet-20241022" => ("3", "15", Some("0.3"), Some("3.75")),
+            "claude-opus-4-5" | "claude-opus-4-5-20251101" | "claude-opus-4-6" => {
+                ("5", "25", Some("0.5"), Some("6.25"))
+            }
+            "claude-opus-4-20250514" | "claude-opus-4-1-20250805" => {
+                ("15", "75", Some("1.5"), Some("18.75"))
+            }
+            "claude-haiku-4-5" | "claude-haiku-4-5-20251001" => {
+                ("1", "5", Some("0.1"), Some("1.25"))
+            }
+            "claude-haiku-5-5" => ("0.1", "0.5", Some("0.01"), Some("0.125")),
+            "claude-sonnet-5-5" | "claude-sonnet-5-6" => ("2", "10", Some("0.1"), Some("2.5")),
+            "claude-opus-5-5" | "claude-opus-5-6" => ("4", "20", Some("0.2"), Some("5")),
+            "claude-fable-5-2" => ("8", "40", Some("0.2"), Some("10")),
+            "deepseek-chat" | "deepseek-reasoner" => ("0.28", "0.42", Some("0.028"), None),
+            "deepseek-v4.1-flash" | "deepseek-flash" => ("0.30", "1.20", Some("0.006"), None),
+            "deepseek-v4-pro" => ("1.32", "3.96", Some("0.132"), None),
+            "gemini-2.5-flash" => ("0.30", "2.5", Some("0.03"), None),
+            "gemini-2.5-flash-lite" => ("0.1", "0.4", Some("0.01"), None),
+            "gemini-2.5-pro" => ("1.25", "10", Some("0.125"), None),
+            "gemini-3.8-flash" => ("0.75", "3.75", Some("0.075"), None),
+            "gemini-4-hydrogen" | "gemini-helium" | "gemini-4-helium" => {
+                ("1.5", "7.5", Some("0.075"), Some("1.875"))
+            }
+            "gemini-4-neon" => ("3", "15", Some("0.15"), Some("3.75")),
+            "gemini-4-carbon" | "gemini-4-argon" => ("4", "20", Some("0.2"), Some("5")),
+            "qwen3.5-397b" => ("0.60", "3.60", Some("0.06"), None),
+            "qwen3.5-plus" => ("0.40", "2.40", Some("0.04"), None),
+            "qwen3.5-flash" => ("0.10", "0.40", Some("0.01"), None),
+            "qwen-plus" => ("0.4", "1.2", None, None),
+            "qwen-turbo" => ("0.05", "0.2", None, None),
+            "qwen-max" => ("1.6", "6.4", None, None),
+            "glm-5" => ("1", "3.2", Some("0.2"), None),
+            "glm-5.3-flash" => ("0.15", "0.5", Some("0.03"), None),
+            "kimi-k3" => ("3", "15", Some("0.3"), None),
+            "kimi-k2.7-code" | "kimi-k2.6" => ("0.95", "4", Some("0.095"), None),
+            "grok-4.7" | "grok-4.6" => ("2", "6", Some("0.5"), None),
+            "grok-4.1-fast" => ("0.2", "0.5", Some("0.05"), None),
+            _ => return None,
+        };
+        Some(PriceSnapshot {
+            source: "flint-reference".into(),
+            input_tier: None,
+            version: "text-usd-2026-12".into(),
+            effective_from_ms: None,
+            currency: "USD".into(),
+            input_price: Some(input.into()),
+            output_price: Some(output.into()),
+            cache_read_price: read.map(String::from),
+            cache_write_price: write.map(String::from),
+        })
+    }
+
+    pub fn new(mut entries: Vec<EffectivePrice>) -> Result<Self, PriceBookError> {
+        for entry in &entries {
+            require_nonempty("provider", &entry.provider)?;
+            require_nonempty("model", &entry.model)?;
+            require_nonempty("price source", &entry.prices.source)?;
+            require_nonempty("price version", &entry.prices.version)?;
+            require_nonempty("currency", &entry.prices.currency)?;
+            if entry
+                .effective_until_ms
+                .is_some_and(|end| end <= entry.effective_from_ms)
+            {
+                return Err(PriceBookError::InvalidWindow);
+            }
+        }
+
+        entries.sort_by(|left, right| {
+            (
+                &left.provider,
+                &left.model,
+                left.priority,
+                left.effective_from_ms,
+            )
+                .cmp(&(
+                    &right.provider,
+                    &right.model,
+                    right.priority,
+                    right.effective_from_ms,
+                ))
+        });
+        if entries.windows(2).any(|pair| {
+            let left = &pair[0];
+            let right = &pair[1];
+            left.provider == right.provider
+                && left.model == right.model
+                && left.priority == right.priority
+                && left.effective_from_ms == right.effective_from_ms
+        }) {
+            return Err(PriceBookError::AmbiguousEntry);
+        }
+
+        Ok(Self { entries })
+    }
+
+    /// Select an exact provider/model match at Unix milliseconds using half-open windows.
+    pub fn select(&self, provider: &str, model: &str, at_ms: u64) -> Option<PriceSnapshot> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                entry.provider == provider
+                    && entry.model == model
+                    && entry.effective_from_ms <= at_ms
+                    && entry.effective_until_ms.is_none_or(|end| at_ms < end)
+            })
+            .max_by_key(|entry| (entry.priority, entry.effective_from_ms))
+            .map(|entry| {
+                let mut prices = entry.prices.clone();
+                prices.effective_from_ms = Some(entry.effective_from_ms);
+                prices
+            })
+    }
+}
+
+fn require_nonempty(field: &'static str, value: &str) -> Result<(), PriceBookError> {
+    if value.trim().is_empty() {
+        Err(PriceBookError::EmptyField(field))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn december_2026_text_rates_and_default_windows_cover_all_reference_ids() {
+        // Model, context tokens, USD per million input, output, cache read and cache write.
+        // A dash means the snapshot must omit the rate, including for unpriced cache reads.
+        let cache = |price: &str| (price != "-").then(|| price.to_owned());
+        for (model, window, input, output, read, write) in [
+            ("gpt-4o", 128_000, "2.5", "10", "1.25", "-"),
+            ("gpt-4o-2024-08-06", 128_000, "2.5", "10", "1.25", "-"),
+            ("gpt-4o-2024-11-20", 128_000, "2.5", "10", "1.25", "-"),
+            ("gpt-4o-mini", 128_000, "0.15", "0.6", "0.075", "-"),
+            (
+                "gpt-4o-mini-2024-07-18",
+                128_000,
+                "0.15",
+                "0.6",
+                "0.075",
+                "-",
+            ),
+            ("gpt-4.1", 1_000_000, "2", "8", "0.5", "-"),
+            ("gpt-4.1-2025-04-14", 1_000_000, "2", "8", "0.5", "-"),
+            ("gpt-4.1-mini", 1_000_000, "0.4", "1.6", "0.1", "-"),
+            (
+                "gpt-4.1-mini-2025-04-14",
+                1_000_000,
+                "0.4",
+                "1.6",
+                "0.1",
+                "-",
+            ),
+            ("gpt-4.1-nano", 1_000_000, "0.1", "0.4", "0.025", "-"),
+            (
+                "gpt-4.1-nano-2025-04-14",
+                1_000_000,
+                "0.1",
+                "0.4",
+                "0.025",
+                "-",
+            ),
+            ("o3", 200_000, "2", "8", "0.5", "-"),
+            ("o4-mini", 200_000, "1.1", "4.4", "0.275", "-"),
+            ("gpt-5", 400_000, "1.25", "10", "0.125", "-"),
+            ("gpt-5-codex", 400_000, "1.25", "10", "0.125", "-"),
+            ("gpt-5.1", 400_000, "1.25", "10", "0.125", "-"),
+            ("gpt-5.1-codex", 400_000, "1.25", "10", "0.125", "-"),
+            ("gpt-5-mini", 400_000, "0.25", "2", "0.025", "-"),
+            ("gpt-5-nano", 400_000, "0.05", "0.4", "0.005", "-"),
+            ("gpt-5.2", 400_000, "1.75", "14", "0.175", "-"),
+            ("gpt-5.2-codex", 400_000, "1.75", "14", "0.175", "-"),
+            ("gpt-5.3-codex", 400_000, "1.75", "14", "0.175", "-"),
+            ("gpt-5.4", 400_000, "1.75", "14", "0.175", "-"),
+            ("gpt-5.5", 400_000, "5", "30", "0.5", "-"),
+            ("gpt-5.6-sol", 400_000, "5", "30", "0.5", "-"),
+            ("gpt-6-luna", 1_000_000, "0.1", "0.5", "0.01", "-"),
+            ("gpt-6.1-terra", 1_000_000, "1", "5", "0.05", "-"),
+            ("gpt-6.1-sol", 1_000_000, "2", "10", "0.1", "-"),
+            ("gpt-6.2-sol", 1_000_000, "2", "10", "0.1", "-"),
+            ("gpt-6-astra", 1_000_000, "10", "50", "1", "-"),
+            ("gpt-6.2-astra", 1_000_000, "8", "40", "0.4", "-"),
+            ("gpt-6.3-astra", 1_000_000, "8", "40", "0.4", "-"),
+            (
+                "claude-sonnet-4-20250514",
+                200_000,
+                "3",
+                "15",
+                "0.3",
+                "3.75",
+            ),
+            ("claude-sonnet-4-5", 200_000, "3", "15", "0.3", "3.75"),
+            (
+                "claude-sonnet-4-5-20250929",
+                200_000,
+                "3",
+                "15",
+                "0.3",
+                "3.75",
+            ),
+            ("claude-sonnet-4-6", 200_000, "3", "15", "0.3", "3.75"),
+            (
+                "claude-3-7-sonnet-20250219",
+                200_000,
+                "3",
+                "15",
+                "0.3",
+                "3.75",
+            ),
+            (
+                "claude-3-5-sonnet-20241022",
+                200_000,
+                "3",
+                "15",
+                "0.3",
+                "3.75",
+            ),
+            ("claude-opus-4-5", 200_000, "5", "25", "0.5", "6.25"),
+            (
+                "claude-opus-4-5-20251101",
+                200_000,
+                "5",
+                "25",
+                "0.5",
+                "6.25",
+            ),
+            ("claude-opus-4-6", 200_000, "5", "25", "0.5", "6.25"),
+            (
+                "claude-opus-4-20250514",
+                200_000,
+                "15",
+                "75",
+                "1.5",
+                "18.75",
+            ),
+            (
+                "claude-opus-4-1-20250805",
+                200_000,
+                "15",
+                "75",
+                "1.5",
+                "18.75",
+            ),
+            ("claude-haiku-4-5", 200_000, "1", "5", "0.1", "1.25"),
+            (
+                "claude-haiku-4-5-20251001",
+                200_000,
+                "1",
+                "5",
+                "0.1",
+                "1.25",
+            ),
+            ("claude-haiku-5-5", 200_000, "0.1", "0.5", "0.01", "0.125"),
+            ("claude-sonnet-5-5", 200_000, "2", "10", "0.1", "2.5"),
+            ("claude-sonnet-5-6", 200_000, "2", "10", "0.1", "2.5"),
+            ("claude-opus-5-5", 200_000, "4", "20", "0.2", "5"),
+            ("claude-opus-5-6", 200_000, "4", "20", "0.2", "5"),
+            ("claude-fable-5-2", 200_000, "8", "40", "0.2", "10"),
+            ("deepseek-chat", 128_000, "0.28", "0.42", "0.028", "-"),
+            ("deepseek-reasoner", 128_000, "0.28", "0.42", "0.028", "-"),
+            (
+                "deepseek-v4.1-flash",
+                1_000_000,
+                "0.30",
+                "1.20",
+                "0.006",
+                "-",
+            ),
+            ("deepseek-flash", 1_000_000, "0.30", "1.20", "0.006", "-"),
+            ("deepseek-v4-pro", 1_000_000, "1.32", "3.96", "0.132", "-"),
+            ("gemini-2.5-flash", 1_000_000, "0.30", "2.5", "0.03", "-"),
+            (
+                "gemini-2.5-flash-lite",
+                1_000_000,
+                "0.1",
+                "0.4",
+                "0.01",
+                "-",
+            ),
+            ("gemini-2.5-pro", 1_000_000, "1.25", "10", "0.125", "-"),
+            ("gemini-3.8-flash", 1_000_000, "0.75", "3.75", "0.075", "-"),
+            (
+                "gemini-4-hydrogen",
+                1_000_000,
+                "1.5",
+                "7.5",
+                "0.075",
+                "1.875",
+            ),
+            ("gemini-helium", 1_000_000, "1.5", "7.5", "0.075", "1.875"),
+            ("gemini-4-helium", 1_000_000, "1.5", "7.5", "0.075", "1.875"),
+            ("gemini-4-neon", 1_000_000, "3", "15", "0.15", "3.75"),
+            ("gemini-4-carbon", 1_000_000, "4", "20", "0.2", "5"),
+            ("gemini-4-argon", 1_000_000, "4", "20", "0.2", "5"),
+            ("qwen3.5-397b", 1_000_000, "0.60", "3.60", "0.06", "-"),
+            ("qwen3.5-plus", 1_000_000, "0.40", "2.40", "0.04", "-"),
+            ("qwen3.5-flash", 1_000_000, "0.10", "0.40", "0.01", "-"),
+            ("qwen-plus", 128_000, "0.4", "1.2", "-", "-"),
+            ("qwen-turbo", 128_000, "0.05", "0.2", "-", "-"),
+            ("qwen-max", 128_000, "1.6", "6.4", "-", "-"),
+            ("glm-5", 200_000, "1", "3.2", "0.2", "-"),
+            ("glm-5.3-flash", 200_000, "0.15", "0.5", "0.03", "-"),
+            ("kimi-k3", 256_000, "3", "15", "0.3", "-"),
+            ("kimi-k2.7-code", 256_000, "0.95", "4", "0.095", "-"),
+            ("kimi-k2.6", 256_000, "0.95", "4", "0.095", "-"),
+            ("grok-4.7", 256_000, "2", "6", "0.5", "-"),
+            ("grok-4.6", 256_000, "2", "6", "0.5", "-"),
+            ("grok-4.1-fast", 256_000, "0.2", "0.5", "0.05", "-"),
+        ] {
+            let expected = PriceSnapshot {
+                source: "flint-reference".into(),
+                version: "text-usd-2026-12".into(),
+                currency: "USD".into(),
+                input_tier: None,
+                effective_from_ms: None,
+                input_price: Some(input.into()),
+                output_price: Some(output.into()),
+                cache_read_price: cache(read),
+                cache_write_price: cache(write),
+            };
+            assert_eq!(PriceBook::reference(model), Some(expected), "{model}");
+            assert_eq!(
+                PriceBook::default_context_limit(model),
+                Some(window),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn vendor_prefixes_normalize_once_for_both_tables() {
+        for (vendor, id) in [
+            ("openai", "gpt-6.3-astra"),
+            ("anthropic", "claude-opus-5-6"),
+            ("google", "gemini-4-argon"),
+            ("deepseek", "deepseek-v4.1-flash"),
+            ("qwen", "qwen3.5-plus"),
+            ("alibaba", "qwen3.5-flash"),
+            ("zhipu", "glm-5"),
+            ("zai", "glm-5.3-flash"),
+            ("moonshot", "kimi-k3"),
+            ("x-ai", "grok-4.7"),
+            ("xai", "grok-4.6"),
+        ] {
+            let decorated = format!("  {vendor}/{id}  ").to_ascii_uppercase();
+            assert_eq!(PriceBook::reference(&decorated), PriceBook::reference(id));
+            assert_eq!(
+                PriceBook::default_context_limit(&decorated),
+                PriceBook::default_context_limit(id)
+            );
+        }
+        for malformed in [
+            "",
+            "  ",
+            "openai/",
+            "other/gpt-6.3-astra",
+            "openai/openai/gpt-6.3-astra",
+        ] {
+            assert_eq!(PriceBook::reference(malformed), None);
+            assert_eq!(PriceBook::default_context_limit(malformed), None);
+        }
+    }
+
+    #[test]
+    fn family_windows_never_assign_prices_or_match_unrelated_versions() {
+        for id in [
+            "gpt-6",
+            "gpt-6.3-custom",
+            "deepseek-v4",
+            "gemini-4-custom",
+            "qwen3.5-custom",
+        ] {
+            assert_eq!(
+                PriceBook::default_context_limit(id),
+                Some(1_000_000),
+                "{id}"
+            );
+            assert_eq!(PriceBook::reference(id), None, "{id}");
+        }
+        for id in [
+            "gpt-60",
+            "gpt-4.10",
+            "deepseek-v40",
+            "gpt-50",
+            "grok-40",
+            "glm-50",
+            "kimi-k30",
+        ] {
+            assert_eq!(PriceBook::default_context_limit(id), None, "{id}");
+            assert_eq!(PriceBook::reference(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn references_are_exact_and_never_invent_missing_rates() {
+        for (model, price) in [
+            ("gpt-4o-mini", "0.15"),
+            ("gpt-6.3-astra", "8"),
+            ("openai/gpt-6.3-astra", "8"),
+            ("gpt-6.2-sol", "2"),
+            ("gpt-5.4", "1.75"),
+            ("gpt-5.5", "5"),
+            ("claude-sonnet-4-5", "3"),
+            ("claude-sonnet-5-6", "2"),
+            ("claude-opus-5-6", "4"),
+            ("anthropic/claude-opus-5-6", "4"),
+            ("deepseek-chat", "0.28"),
+            ("deepseek-v4.1-flash", "0.30"),
+            ("deepseek-v4-pro", "1.32"),
+            ("deepseek/deepseek-v4-pro", "1.32"),
+            ("gemini-2.5-pro", "1.25"),
+            ("gemini-3.8-flash", "0.75"),
+            ("gemini-4-hydrogen", "1.5"),
+            ("gemini-helium", "1.5"),
+            ("gemini-4-neon", "3"),
+            ("gemini-4-carbon", "4"),
+            ("gemini-4-argon", "4"),
+            ("qwen-plus", "0.4"),
+            ("qwen3.5-plus", "0.40"),
+            ("glm-5", "1"),
+            ("kimi-k3", "3"),
+            ("grok-4.7", "2"),
+        ] {
+            assert_eq!(
+                PriceBook::reference(model)
+                    .expect("reference")
+                    .input_price
+                    .as_deref(),
+                Some(price),
+                "model={model}"
+            );
+        }
+        assert_eq!(
+            PriceBook::default_context_limit("deepseek-v4-pro"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            PriceBook::default_context_limit("openai/gpt-6.3-astra"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            PriceBook::default_context_limit("claude-opus-5-6"),
+            Some(200_000)
+        );
+        assert_eq!(PriceBook::default_context_limit("kimi-k3"), Some(256_000));
+        assert_eq!(PriceBook::default_context_limit("unknown-model"), None);
+        assert!(PriceBook::reference("gpt-4o-mini-custom").is_none());
+        assert!(PriceBook::reference("gemini-4-titanium").is_none());
+        assert!(PriceBook::reference("claude-mythos-5-2").is_none());
+        assert!(
+            PriceBook::reference("qwen-plus")
+                .expect("qwen")
+                .cache_read_price
+                .is_none()
+        );
+    }
+
+    fn entry(
+        priority: PricePriority,
+        effective_from_ms: u64,
+        effective_until_ms: Option<u64>,
+        version: &str,
+    ) -> EffectivePrice {
+        EffectivePrice {
+            provider: "provider-a".into(),
+            model: "model-a".into(),
+            priority,
+            effective_from_ms,
+            effective_until_ms,
+            prices: PriceSnapshot {
+                source: match priority {
+                    PricePriority::Community => "community-feed".into(),
+                    PricePriority::UserOverride => "user-settings".into(),
+                },
+                version: version.into(),
+                input_tier: None,
+                effective_from_ms: None,
+                currency: "USD".into(),
+                input_price: Some("2".into()),
+                output_price: Some("4".into()),
+                cache_read_price: None,
+                cache_write_price: None,
+            },
+        }
+    }
+
+    #[test]
+    fn input_tiers_follow_the_selected_version_and_user_override() -> Result<(), PriceBookError> {
+        let mut custom = entry(PricePriority::UserOverride, 100, Some(300), "override-v1");
+        custom.prices.input_tier = Some(Box::new(flint_protocol::InputPriceTier {
+            starts_at: 1000,
+            input_price: Some("5".into()),
+            output_price: Some("8".into()),
+            cache_read_price: None,
+            cache_write_price: None,
+        }));
+        let book = PriceBook::new(vec![
+            entry(PricePriority::Community, 0, None, "base"),
+            custom,
+        ])?;
+        for (at, threshold) in [
+            (99, None),
+            (100, Some(1000)),
+            (299, Some(1000)),
+            (300, None),
+        ] {
+            let selected = book.select("provider-a", "model-a", at).expect("price");
+            assert_eq!(selected.input_tier.map(|t| t.starts_at), threshold);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn user_override_wins_and_selected_effective_start_is_snapshotted() -> Result<(), PriceBookError>
+    {
+        let book = PriceBook::new(vec![
+            entry(PricePriority::Community, 200, None, "community-v2"),
+            entry(PricePriority::UserOverride, 100, Some(300), "override-v1"),
+        ])?;
+
+        let selected = book
+            .select("provider-a", "model-a", 250)
+            .ok_or(PriceBookError::EmptyField("selection"))?;
+        assert_eq!(selected.source, "user-settings");
+        assert_eq!(selected.version, "override-v1");
+        assert_eq!(selected.effective_from_ms, Some(100));
+        Ok(())
+    }
+
+    #[test]
+    fn effective_windows_are_half_open_and_latest_active_version_wins() -> Result<(), PriceBookError>
+    {
+        let book = PriceBook::new(vec![
+            entry(PricePriority::Community, 0, Some(200), "community-v1"),
+            entry(PricePriority::Community, 200, Some(300), "community-v2"),
+        ])?;
+
+        assert_eq!(
+            book.select("provider-a", "model-a", 199)
+                .as_ref()
+                .map(|price| price.version.as_str()),
+            Some("community-v1")
+        );
+        assert_eq!(
+            book.select("provider-a", "model-a", 200)
+                .as_ref()
+                .map(|price| price.version.as_str()),
+            Some("community-v2")
+        );
+        assert!(book.select("provider-a", "model-a", 300).is_none());
+        assert!(book.select("provider-b", "model-a", 250).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_and_ambiguous_entries_are_rejected() {
+        assert_eq!(
+            PriceBook::new(vec![entry(PricePriority::Community, 20, Some(20), "v1")]).err(),
+            Some(PriceBookError::InvalidWindow)
+        );
+        assert_eq!(
+            PriceBook::new(vec![
+                entry(PricePriority::Community, 10, None, "v1"),
+                entry(PricePriority::Community, 10, Some(20), "v2"),
+            ])
+            .err(),
+            Some(PriceBookError::AmbiguousEntry)
+        );
+    }
+}

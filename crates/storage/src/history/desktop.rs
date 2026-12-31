@@ -1,0 +1,869 @@
+//! Only the desktop owner opens this catalog. Empty chats survive a restart.
+use super::HistoryError;
+use super::{History, Result, WorktreeRecord};
+use flint_protocol::{
+    AgentMode, ChatSession, DesktopSettings, ModelRef, ReasoningEffort, WireU64, Workspace,
+};
+use rusqlite::{OptionalExtension, params};
+
+/// Local registration only. Never accepted from desktop IPC or model output.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliAdapter {
+    Ask,
+    Review,
+    CodexLocal { port: u16, model: String },
+}
+
+impl CliAdapter {
+    pub fn codex_local(port: u16, model: &str) -> Result<Self> {
+        if port < 1024
+            || model.is_empty()
+            || model.len() > 128
+            || !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+        {
+            return Err(HistoryError::Invalid("invalid local Codex route"));
+        }
+        Ok(Self::CodexLocal {
+            port,
+            model: model.to_owned(),
+        })
+    }
+
+    pub fn worktree(&self) -> bool {
+        !matches!(self, Self::Ask)
+    }
+}
+
+impl From<bool> for CliAdapter {
+    fn from(worktree: bool) -> Self {
+        if worktree { Self::Review } else { Self::Ask }
+    }
+}
+
+fn effort(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<ReasoningEffort>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|value| {
+            serde_json::from_str(&value).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    column,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })
+        })
+        .transpose()
+}
+
+fn decode_mode(raw: Option<String>) -> Result<Option<AgentMode>> {
+    raw.map(|s| serde_json::from_str(&s).map_err(|_| HistoryError::Invalid("invalid chat policy")))
+        .transpose()
+}
+
+fn workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
+    Ok(Workspace {
+        cli: None,
+        workspace_id: row.get(0)?,
+        name: row.get(1)?,
+        root_path: row.get(2)?,
+    })
+}
+
+impl History {
+    pub fn init_desktop(&self) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS desktop_workspaces (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_sessions (id INTEGER PRIMARY KEY) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_summaries (
+                session_id TEXT PRIMARY KEY, through_no INTEGER NOT NULL,
+                request_id TEXT NOT NULL REFERENCES usage_snapshots(request_id),
+                body TEXT NOT NULL,
+                FOREIGN KEY(session_id,through_no) REFERENCES turns(session_id,turn_no)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_summary_parts (
+                session_id TEXT PRIMARY KEY, turn_no INTEGER NOT NULL,
+                next_byte INTEGER NOT NULL CHECK(next_byte>0),
+                request_id TEXT NOT NULL REFERENCES usage_snapshots(request_id),
+                body TEXT NOT NULL,
+                FOREIGN KEY(session_id,turn_no) REFERENCES turns(session_id,turn_no)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_verifiers (
+                workspace_id INTEGER PRIMARY KEY REFERENCES desktop_workspaces(id),
+                directory TEXT NOT NULL, build BLOB NOT NULL CHECK(length(build)=32),
+                test BLOB NOT NULL CHECK(length(test)=32)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_cli (
+                workspace_id INTEGER PRIMARY KEY REFERENCES desktop_workspaces(id),
+                directory TEXT NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_cli_choices (
+                chat INTEGER PRIMARY KEY REFERENCES desktop_sessions(id) ON DELETE CASCADE) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_cli_scratch (
+                request_id TEXT PRIMARY KEY REFERENCES permission_requests(request_id),
+                nonce BLOB NOT NULL UNIQUE CHECK(length(nonce)=16),
+                identity BLOB NOT NULL CHECK(length(identity)=32),
+                deferrals INTEGER NOT NULL DEFAULT 0) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_prompt_prefixes (
+                sequence INTEGER PRIMARY KEY REFERENCES usage_snapshots(sequence) ON DELETE CASCADE,
+                session_id TEXT NOT NULL, role TEXT NOT NULL, route TEXT NOT NULL,
+                system BLOB NOT NULL, rules BLOB NOT NULL, tools BLOB NOT NULL,
+                changes TEXT NOT NULL) STRICT;
+             CREATE INDEX IF NOT EXISTS desktop_previous_prefix ON desktop_prompt_prefixes(session_id,role,sequence);
+             CREATE TABLE IF NOT EXISTS desktop_changes (
+                session_id TEXT NOT NULL, turn_no INTEGER NOT NULL, path TEXT NOT NULL,
+                original TEXT NOT NULL REFERENCES snapshots(snapshot_id),
+                latest TEXT NOT NULL REFERENCES snapshots(snapshot_id),
+                expected BLOB, diff_id TEXT NOT NULL, revisions INTEGER NOT NULL,
+                PRIMARY KEY(session_id,turn_no,path),
+                FOREIGN KEY(session_id,turn_no) REFERENCES turns(session_id,turn_no)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_undo (
+                session_id TEXT NOT NULL, turn_no INTEGER NOT NULL, completed INTEGER NOT NULL,
+                PRIMARY KEY(session_id,turn_no)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_worktrees (
+                session_id TEXT NOT NULL, turn_no INTEGER NOT NULL,
+                repository TEXT NOT NULL, checkout TEXT NOT NULL UNIQUE,
+                branch TEXT NOT NULL UNIQUE, base_commit TEXT NOT NULL,
+                PRIMARY KEY(session_id,turn_no),
+                FOREIGN KEY(session_id,turn_no) REFERENCES turns(session_id,turn_no)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_git_actions (
+                seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE
+                  REFERENCES permission_requests(request_id) ON DELETE CASCADE,
+                before_head TEXT NOT NULL, after_head TEXT, finished_at_ms INTEGER) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_mcp (
+                id TEXT PRIMARY KEY, workspace_id INTEGER REFERENCES desktop_workspaces(id) ON DELETE CASCADE,
+                data TEXT NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32),
+                approval TEXT UNIQUE NOT NULL REFERENCES permission_requests(request_id)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_settings (id INTEGER PRIMARY KEY CHECK (id=1), data TEXT NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_secrets (provider_id TEXT PRIMARY KEY, protected BLOB NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_choices (
+                chat INTEGER PRIMARY KEY REFERENCES desktop_sessions(id) ON DELETE CASCADE,
+                provider_id TEXT NOT NULL, model_id TEXT NOT NULL) STRICT;
+             CREATE INDEX IF NOT EXISTS desktop_turn_events ON session_events(session_id, turn_no, sequence);"
+        )?;
+        // Both old catalogs and fresh installations use the same migration path.
+        if !tx.column_exists(None, "desktop_sessions", "workspace_id")? {
+            tx.execute_batch("ALTER TABLE desktop_sessions ADD COLUMN workspace_id INTEGER REFERENCES desktop_workspaces(id)")?;
+        }
+        if !tx.column_exists(None, "desktop_sessions", "mode")? {
+            tx.execute_batch("ALTER TABLE desktop_sessions ADD COLUMN mode TEXT")?;
+        }
+        if !tx.column_exists(None, "desktop_sessions", "planner")? {
+            tx.execute_batch(
+                "ALTER TABLE desktop_sessions ADD COLUMN planner INTEGER NOT NULL DEFAULT 0 CHECK(planner IN (0,1))",
+            )?;
+        }
+        if !tx.column_exists(None, "desktop_sessions", "trim_through")? {
+            tx.execute_batch(
+                "ALTER TABLE desktop_sessions ADD COLUMN trim_through INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        if !tx.column_exists(None, "desktop_choices", "effort")? {
+            tx.execute_batch("ALTER TABLE desktop_choices ADD COLUMN effort TEXT")?;
+        }
+        if !tx.column_exists(None, "desktop_cli", "worktree")? {
+            tx.execute_batch(
+                "ALTER TABLE desktop_cli ADD COLUMN worktree INTEGER NOT NULL DEFAULT 0 CHECK(worktree IN (0,1))",
+            )?;
+        }
+        if !tx.column_exists(None, "desktop_cli", "codex_local")? {
+            tx.execute_batch("ALTER TABLE desktop_cli ADD COLUMN codex_local TEXT")?;
+        }
+        // Keep the approved JSON byte-for-byte, including rows predating SSE.
+        if !tx.column_exists(None, "desktop_mcp", "transport")? {
+            tx.execute_batch(
+                "ALTER TABLE desktop_mcp ADD COLUMN transport TEXT NOT NULL DEFAULT 'stdio'
+                 CHECK(transport IN ('stdio','sse'))",
+            )?;
+        }
+        super::sessions::migrate(&tx)?;
+        super::search::migrate(&tx)?;
+        super::images::migrate(&tx)?;
+        tx.commit()?;
+        self.collect_session_blobs()?;
+        Ok(())
+    }
+
+    /// Reserve the exact checkout before spawning Git. An interrupted creation
+    /// leaves a record for inspection, never an instruction to repeat checkout.
+    pub fn reserve_desktop_worktree(
+        &self,
+        session: &str,
+        turn: &str,
+        tree: &WorktreeRecord,
+    ) -> Result<()> {
+        if self.db.execute(
+            "INSERT INTO desktop_worktrees(session_id,turn_no,repository,checkout,branch,base_commit)
+             SELECT session_id,turn_no,?3,?4,?5,?6 FROM ask_requests
+             WHERE session_id=?1 AND stream_turn=?2 AND state='streaming'",
+            params![session, turn, tree.repository, tree.checkout, tree.branch, tree.base_commit],
+        )? != 1 {
+            return Err(HistoryError::Invalid("inactive desktop worktree owner"));
+        }
+        Ok(())
+    }
+
+    pub fn desktop_worktree(&self, session: &str, turn: &str) -> Result<Option<WorktreeRecord>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT w.repository,w.checkout,w.branch,w.base_commit FROM desktop_worktrees w
+             JOIN ask_requests r USING(session_id,turn_no)
+             WHERE r.session_id=?1 AND r.stream_turn=?2",
+                params![session, turn],
+                |row| {
+                    Ok(WorktreeRecord {
+                        repository: row.get(0)?,
+                        checkout: row.get(1)?,
+                        branch: row.get(2)?,
+                        base_commit: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Compare adjacent sends for the same role, even across daemon restarts.
+    /// A stable local prefix does not explain a provider-side miss.
+    pub fn record_prompt_prefix(
+        &self,
+        request_id: &str,
+        route: &str,
+        [system, rules, tools]: [&[u8; 32]; 3],
+    ) -> Result<()> {
+        if self.db.execute(
+            "WITH current AS (
+                SELECT sequence, session_id, json_extract(snapshot_json,'$.role') AS role
+                FROM usage_snapshots WHERE request_id=?1
+            ), previous AS (
+                SELECT p.* FROM desktop_prompt_prefixes p JOIN current c USING(session_id,role)
+                WHERE p.sequence<c.sequence ORDER BY p.sequence DESC LIMIT 1
+            )
+            INSERT INTO desktop_prompt_prefixes(sequence,session_id,role,route,system,rules,tools,changes)
+            SELECT c.sequence,c.session_id,c.role,?2,?3,?4,?5,
+              CASE WHEN p.sequence IS NULL THEN 'initial'
+                   WHEN p.route=?2 AND p.system=?3 AND p.rules=?4 AND p.tools=?5 THEN 'unchanged'
+                   ELSE rtrim(iif(p.route<>?2,'route,','') || iif(p.system<>?3,'system,','') ||
+                              iif(p.rules<>?4,'rules,','') || iif(p.tools<>?5,'tools,',''), ',') END
+            FROM current c LEFT JOIN previous p USING(session_id,role)",
+            params![request_id, route, system, rules, tools],
+        )? != 1 {
+            return Err(HistoryError::UsageIdentity);
+        }
+        Ok(())
+    }
+
+    /// Host registration only. Desktop settings and model tools cannot modify this table.
+    pub fn register_verifiers(
+        &self,
+        workspace: u32,
+        directory: &str,
+        images: [[u8; 32]; 2],
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO desktop_verifiers(workspace_id,directory,build,test) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(workspace_id) DO UPDATE SET directory=excluded.directory,build=excluded.build,test=excluded.test",
+            params![workspace,directory,images[0],images[1]],
+        )?;
+        Ok(())
+    }
+
+    pub fn verifiers(&self, workspace: u32) -> Result<Option<(String, [[u8; 32]; 2])>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT directory,build,test FROM desktop_verifiers WHERE workspace_id=?1",
+                [workspace],
+                |row| Ok((row.get(0)?, [row.get(1)?, row.get(2)?])),
+            )
+            .optional()?)
+    }
+
+    /// Always derive the parent from the open private store. Journal entries
+    /// contain fixed-size identifiers, never paths supplied by a CLI.
+    pub fn cli_scratch_root(&self) -> std::io::Result<&std::path::Path> {
+        self.db
+            .path()
+            .map(std::path::Path::new)
+            .and_then(std::path::Path::parent)
+            .filter(|p| p.is_absolute() && self.blobs.writable)
+            .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+    }
+
+    /// Commit before spawning. Only the consumed launch for this live turn
+    /// can own a home, independently of other sessions in the same store.
+    pub fn record_cli_scratch(
+        &self,
+        request: &str,
+        nonce: &[u8; 16],
+        identity: &[u8; 32],
+    ) -> Result<()> {
+        if self.db.execute(
+            "INSERT INTO desktop_cli_scratch(request_id,nonce,identity)
+             SELECT p.request_id,?2,?3 FROM permission_requests p
+             JOIN ask_requests a ON a.session_id=p.session_id
+                AND a.stream_task=p.task_id AND a.stream_turn=p.turn_id
+             WHERE p.request_id=?1 AND p.operation='cli_codex'
+                AND p.state='consumed' AND a.state='streaming'",
+            params![request, nonce, identity],
+        )? != 1
+        {
+            return Err(HistoryError::Invalid("no active Codex launch"));
+        }
+        Ok(())
+    }
+
+    /// Called under the exclusive desktop lease after interruption recovery.
+    /// Bound startup work and release the statement before any filesystem IO.
+    pub fn pending_cli_scratch(&self) -> Result<Vec<([u8; 16], [u8; 32])>> {
+        let mut query = self.db.prepare(
+            "SELECT s.nonce,s.identity FROM desktop_cli_scratch s
+             JOIN permission_requests p USING(request_id)
+             JOIN ask_requests a ON a.session_id=p.session_id
+                AND a.stream_task=p.task_id AND a.stream_turn=p.turn_id
+             WHERE p.operation='cli_codex' AND p.state='consumed' AND a.state<>'streaming'
+             ORDER BY s.deferrals,s.rowid DESC LIMIT 32",
+        )?;
+        Ok(query
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Retain unresolved identities, rotating them behind untried records
+    /// so that persistent conflicts cannot monopolize the recovery budget.
+    pub fn finish_cli_scratch(
+        &self,
+        nonce: &[u8; 16],
+        identity: &[u8; 32],
+        removed: bool,
+    ) -> Result<()> {
+        let sql = if removed {
+            "DELETE FROM desktop_cli_scratch WHERE nonce=?1 AND identity=?2"
+        } else {
+            "UPDATE desktop_cli_scratch SET deferrals=deferrals+1 WHERE nonce=?1 AND identity=?2"
+        };
+        if self.db.execute(sql, params![nonce, identity])? != 1 {
+            return Err(HistoryError::Invalid("Codex home identity changed"));
+        }
+        Ok(())
+    }
+
+    pub fn register_cli(&self, workspace: u32, directory: &str, digest: [u8; 32]) -> Result<()> {
+        self.register_cli_adapter(workspace, directory, digest, false)
+    }
+
+    pub fn register_cli_adapter(
+        &self,
+        workspace: u32,
+        directory: &str,
+        digest: [u8; 32],
+        adapter: impl Into<CliAdapter>,
+    ) -> Result<()> {
+        let adapter = adapter.into();
+        let worktree = adapter.worktree();
+        let route = if let CliAdapter::CodexLocal { port, model } = adapter {
+            CliAdapter::codex_local(port, &model)?;
+            Some(format!("{port}:{model}"))
+        } else {
+            None
+        };
+        let tx = self.db.unchecked_transaction()?;
+        // A prior choice of question-only transport is never an opt-in to
+        // workspace access. Changing contracts requires an explicit reselection.
+        tx.execute(
+            "DELETE FROM desktop_cli_choices WHERE chat IN (
+                SELECT s.id FROM desktop_sessions s JOIN desktop_cli c USING(workspace_id)
+                WHERE s.workspace_id=?1 AND (c.worktree<>?2 OR c.codex_local IS NOT ?3))",
+            params![workspace, worktree, route],
+        )?;
+        tx.execute(
+            "INSERT INTO desktop_cli(workspace_id,directory,digest,worktree,codex_local) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(workspace_id) DO UPDATE SET directory=excluded.directory,digest=excluded.digest,
+             worktree=excluded.worktree,codex_local=excluded.codex_local",
+            params![workspace, directory, digest, worktree, route],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn cli_adapter(&self, workspace: u32) -> Result<CliAdapter> {
+        let worktree = self.cli_uses_worktree(workspace)?;
+        if self.db.column_exists(None, "desktop_cli", "codex_local")? {
+            let value: Option<String> = self.db.query_row(
+                "SELECT codex_local FROM desktop_cli WHERE workspace_id=?1",
+                [workspace],
+                |row| row.get(0),
+            )?;
+            if let Some(route) = value {
+                let invalid = || HistoryError::Invalid("invalid local Codex registration");
+                let (port, model) = route
+                    .split_once(':')
+                    .filter(|_| worktree)
+                    .ok_or_else(invalid)?;
+                return CliAdapter::codex_local(port.parse().map_err(|_| invalid())?, model);
+            }
+        }
+        Ok(worktree.into())
+    }
+
+    pub fn cli_uses_worktree(&self, workspace: u32) -> Result<bool> {
+        // cli-status also runs read-only against unmigrated catalogs.
+        if !self.db.column_exists(None, "desktop_cli", "worktree")? {
+            return Ok(false);
+        }
+        Ok(self.db.query_row(
+            "SELECT worktree FROM desktop_cli WHERE workspace_id=?1",
+            [workspace],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn cli(&self, workspace: u32) -> Result<Option<(String, [u8; 32])>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT directory,digest FROM desktop_cli WHERE workspace_id=?1",
+                [workspace],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// List registrations without loading adapter paths or image digests into
+    /// the desktop catalog. The desktop owner bounds the project count.
+    pub fn cli_workspaces(&self) -> Result<std::collections::HashSet<u32>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT workspace_id FROM desktop_cli")?;
+        Ok(query
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn chat_uses_cli(&self, id: u32) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_cli_choices WHERE chat=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn select_cli(&self, id: u32) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        if tx.execute(
+            "INSERT INTO desktop_cli_choices(chat)
+             SELECT id FROM desktop_sessions JOIN desktop_cli USING(workspace_id)
+             WHERE id=?1 ON CONFLICT(chat) DO UPDATE SET chat=excluded.chat",
+            [id],
+        )? != 1
+        {
+            return Err(HistoryError::Invalid("no registered CLI"));
+        }
+        tx.execute("DELETE FROM desktop_choices WHERE chat=?1", [id])?;
+        tx.execute("UPDATE desktop_sessions SET planner=0 WHERE id=?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn select_chat_planner(&self, id: u32, enabled: bool) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        if tx.execute(
+            "UPDATE desktop_sessions SET planner=?2 WHERE id=?1",
+            params![id, enabled],
+        )? != 1
+        {
+            return Err(HistoryError::Invalid("unknown session"));
+        }
+        if enabled {
+            tx.execute("DELETE FROM desktop_cli_choices WHERE chat=?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn workspaces(&self) -> Result<Vec<Workspace>> {
+        let mut query = self
+            .db
+            .prepare_cached("SELECT id,name,root_path FROM desktop_workspaces ORDER BY id DESC")?;
+        Ok(query
+            .query_map([], workspace)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn workspace(&self, id: u32) -> Result<Option<Workspace>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id,name,root_path FROM desktop_workspaces WHERE id=?1",
+                [id],
+                workspace,
+            )
+            .optional()?)
+    }
+
+    pub fn add_workspace(&self, name: &str, root: &str) -> Result<Workspace> {
+        Ok(self.db.query_row(
+            "INSERT INTO desktop_workspaces(id,name,root_path)
+             VALUES ((SELECT workspace+1 FROM desktop_sequence),?1,?2)
+             ON CONFLICT(root_path) DO UPDATE SET name=excluded.name RETURNING id,name,root_path",
+            params![name, root],
+            workspace,
+        )?)
+    }
+
+    pub fn chat_mode(&self, id: u32) -> Result<Option<AgentMode>> {
+        let value: Option<String> =
+            self.db
+                .query_row("SELECT mode FROM desktop_sessions WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+        decode_mode(value)
+    }
+
+    pub fn select_mode(&self, id: u32, mode: AgentMode) -> Result<()> {
+        let value =
+            serde_json::to_string(&mode).map_err(|_| HistoryError::Invalid("invalid mode"))?;
+        if self.db.execute(
+            "UPDATE desktop_sessions SET mode=?2 WHERE id=?1",
+            params![id, value],
+        )? != 1
+        {
+            return Err(HistoryError::Invalid("unknown session"));
+        }
+        Ok(())
+    }
+
+    pub fn chat_workspace(&self, chat: u32) -> Result<Option<u32>> {
+        Ok(self.db.query_row(
+            "SELECT workspace_id FROM desktop_sessions WHERE id=?1",
+            [chat],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn desktop_settings(&self) -> Result<DesktopSettings> {
+        let data: Option<String> = self
+            .db
+            .query_row("SELECT data FROM desktop_settings WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        match data {
+            Some(data) => serde_json::from_str(&data)
+                .map_err(|_| HistoryError::Invalid("invalid desktop settings")),
+            None => Ok(DesktopSettings::default()),
+        }
+    }
+
+    pub fn protected_key(&self, provider: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT protected FROM desktop_secrets WHERE provider_id=?1",
+                [provider],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Commit public metadata, encrypted key rotation and invalidated choices together.
+    pub fn save_desktop_settings(
+        &mut self,
+        settings: &DesktopSettings,
+        rotation: Option<(&str, &[u8])>,
+    ) -> Result<()> {
+        let data = serde_json::to_string(settings)
+            .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?;
+        let tx = self.db.transaction()?;
+        tx.execute("INSERT INTO desktop_settings VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [&data])?;
+        if let Some((id, protected)) = rotation {
+            tx.execute("INSERT INTO desktop_secrets VALUES (?1,?2) ON CONFLICT(provider_id) DO UPDATE SET protected=excluded.protected",params![id,protected])?;
+        }
+        tx.execute(
+            "DELETE FROM desktop_secrets WHERE provider_id NOT IN
+            (SELECT value->>'id' FROM json_each(?1,'$.providers'))",
+            [&data],
+        )?;
+        tx.execute(
+            "DELETE FROM desktop_choices WHERE (provider_id,model_id) NOT IN
+            (SELECT m.value->>'provider_id',m.value->>'model_id' FROM json_each(?1,'$.models') m
+             JOIN json_each(?1,'$.providers') p ON p.value->>'id'=m.value->>'provider_id'
+             WHERE m.value->>'enabled' AND p.value->>'enabled')",
+            [&data],
+        )?;
+        if !settings.routing.planner.as_ref().is_some_and(|choice| {
+            settings
+                .providers
+                .iter()
+                .any(|p| p.enabled && p.id == choice.provider_id)
+                && settings.models.iter().any(|m| {
+                    m.enabled
+                        && m.provider_id == choice.provider_id
+                        && m.model_id == choice.model_id
+                })
+        }) {
+            tx.execute("UPDATE desktop_sessions SET planner=0 WHERE planner=1", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn select_chat_model(&self, id: u32, model: Option<&ModelRef>) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM desktop_cli_choices WHERE chat=?1", [id])?;
+        if let Some(model) = model {
+            let effort = model
+                .reasoning_effort
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| HistoryError::Invalid("invalid reasoning effort"))?;
+            tx.execute(
+                "INSERT INTO desktop_choices(chat,provider_id,model_id,effort) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(chat) DO UPDATE SET provider_id=excluded.provider_id,model_id=excluded.model_id,effort=excluded.effort",
+                params![id,model.provider_id,model.model_id,effort],
+            )?;
+        } else {
+            tx.execute("DELETE FROM desktop_choices WHERE chat=?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn chat_model(&self, id: u32) -> Result<Option<ModelRef>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT provider_id,model_id,effort FROM desktop_choices WHERE chat=?1",
+                [id],
+                |row| {
+                    Ok(ModelRef {
+                        provider_id: row.get(0)?,
+                        model_id: row.get(1)?,
+                        reasoning_effort: effort(row, 2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Resolve an artifact through its owning desktop turn. No client-controlled Blob IDs.
+    pub fn chat_artifact(
+        &self,
+        session: &str,
+        turn: &str,
+        call: &str,
+    ) -> Result<Option<super::StoredText>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT a.byte_len,a.inline_text,a.blob_hash,a.preview FROM artifacts a
+             JOIN ask_requests r USING(session_id,turn_no)
+             WHERE a.session_id=?1 AND r.stream_turn=?2 AND a.call_id=?3",
+        )?;
+        let mut rows = query.query(params![session, turn, call])?;
+        rows.next()?
+            .map(|row| super::decode_body(row, 0))
+            .transpose()
+    }
+
+    pub fn interrupt_chat(&mut self, session: &str, now_ms: u64) -> Result<()> {
+        let now =
+            i64::try_from(now_ms).map_err(|_| HistoryError::Invalid("Ask interruption time"))?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        super::events::interrupt(
+            &tx,
+            now,
+            Some(session),
+            super::PermissionRevocation::Interrupted,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn create_chat(&self) -> Result<ChatSession> {
+        self.create_chat_in(None)
+    }
+
+    pub fn create_chat_in(&self, workspace_id: Option<u32>) -> Result<ChatSession> {
+        let id: u32 = self.db.query_row(
+            "INSERT INTO desktop_sessions(id,workspace_id) VALUES ((SELECT chat+1 FROM desktop_sequence),?1) RETURNING id",
+            [workspace_id],
+            |r| r.get(0),
+        )?;
+        Ok(ChatSession {
+            pinned: Some(false),
+            archived: Some(false),
+            cli: None,
+            planner: None,
+            mode: None,
+            workspace_id,
+            session_id: format!("chat-{id}"),
+            label: "新对话".into(),
+            after: WireU64(0),
+            model: None,
+        })
+    }
+
+    pub fn has_chat(&self, id: u32) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_sessions WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Read the cursor in the same statement as the head turn. Replay that
+    /// turn from its first event, including partial output after a disconnect.
+    pub fn chat_sessions(&self, before: Option<u32>) -> Result<(Vec<ChatSession>, Option<u32>)> {
+        self.chat_sessions_in(before, false)
+    }
+
+    pub fn chat_sessions_in(
+        &self,
+        before: Option<u32>,
+        archived: bool,
+    ) -> Result<(Vec<ChatSession>, Option<u32>)> {
+        // The public cursor stays an ID. Resolve its sort key and page against
+        // the same WAL snapshot, even across the pinned/unpinned boundary.
+        let tx = self.db.unchecked_transaction()?;
+        let (pin, updated, id) = match before {
+            None => (2_i64, i64::MAX, i64::MAX),
+            Some(id) => tx.query_row(
+                "SELECT pinned,updated_at,id FROM desktop_sessions WHERE id=?1 AND archived=?2",
+                params![id, archived],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?,
+        };
+        let mut query = tx.prepare_cached(
+            "SELECT id, s.title,
+             COALESCE((SELECT MIN(sequence)-1 FROM session_events WHERE session_id='chat-'||s.id
+               AND turn_no=(SELECT MAX(turn_no) FROM turns WHERE session_id='chat-'||s.id)),0), c.provider_id,c.model_id,c.effort,s.workspace_id,s.mode,
+               EXISTS(SELECT 1 FROM desktop_cli_choices WHERE chat=s.id),s.pinned,s.planner
+             FROM desktop_sessions s LEFT JOIN desktop_choices c ON c.chat=s.id
+             WHERE archived=?1 AND (s.pinned,s.updated_at,s.id)<(?2,?3,?4)
+             ORDER BY s.pinned DESC,s.updated_at DESC,s.id DESC LIMIT 51"
+        )?;
+        let mut rows = query.query(params![archived, pin, updated, id])?;
+        let mut sessions = Vec::new();
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            if sessions.len() == 50 {
+                return Ok((sessions, last));
+            }
+            let id: u32 = row.get(0)?;
+            last = Some(id);
+            sessions.push(ChatSession {
+                pinned: Some(row.get(9)?),
+                archived: Some(archived),
+                cli: row.get::<_, bool>(8)?.then_some(true),
+                planner: row.get::<_, bool>(10)?.then_some(true),
+                mode: decode_mode(row.get(7)?)?,
+                workspace_id: row.get(6)?,
+                session_id: format!("chat-{id}"),
+                label: row.get(1)?,
+                model: match row.get(3)? {
+                    Some(provider_id) => Some(ModelRef {
+                        provider_id,
+                        model_id: row.get(4)?,
+                        reasoning_effort: effort(row, 5)?,
+                    }),
+                    None => None,
+                },
+                after: WireU64(
+                    u64::try_from(row.get::<_, i64>(2)?)
+                        .map_err(|_| super::HistoryError::Invalid("negative chat cursor"))?,
+                ),
+            });
+        }
+        Ok((sessions, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planner_migrates_reopens_and_excludes_cli() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        db.add_workspace("fixture", "fixture")?;
+        db.create_chat_in(Some(1))?;
+        db.rename_session(1, "旧会话")?;
+        db.db
+            .execute_batch("ALTER TABLE desktop_sessions DROP COLUMN planner")?;
+        db.init_desktop()?;
+        assert_eq!(db.chat_sessions(None)?.0[0].planner, None);
+        assert!(db.select_chat_planner(2, true).is_err());
+        db.register_cli_adapter(1, "review", [1; 32], CliAdapter::Review)?;
+        db.select_cli(1)?;
+        db.select_chat_planner(1, false)?;
+        assert!(db.chat_uses_cli(1)?);
+        db.select_chat_planner(1, true)?;
+        drop(db);
+
+        let mut db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        let sessions = db.chat_sessions(None)?.0;
+        assert_eq!(sessions[0].label, "旧会话");
+        assert_eq!(sessions[0].planner, Some(true));
+        assert_eq!(sessions[0].cli, None);
+        db.select_cli(1)?;
+        assert_eq!(db.chat_sessions(None)?.0[0].planner, None);
+        db.select_chat_planner(1, true)?;
+        db.archive_session(1, true)?;
+        let mut settings = DesktopSettings::default();
+        settings.routing.planner = Some(ModelRef {
+            provider_id: "removed".into(),
+            model_id: "missing".into(),
+            reasoning_effort: None,
+        });
+        db.save_desktop_settings(&settings, None)?;
+        assert_eq!(db.chat_sessions_in(None, true)?.0[0].planner, None);
+        Ok(())
+    }
+
+    #[test]
+    fn codex_route_migration_and_reselection_fail_closed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        db.add_workspace("fixture", "fixture")?;
+        db.create_chat_in(Some(1))?;
+        db.register_cli_adapter(1, "review", [1; 32], CliAdapter::Review)?;
+        db.select_cli(1)?;
+        db.db
+            .execute_batch("ALTER TABLE desktop_cli DROP COLUMN codex_local")?;
+        assert_eq!(
+            History::read_only(tmp.path())?.cli_adapter(1)?,
+            CliAdapter::Review
+        );
+        db.init_desktop()?;
+        assert!(db.chat_uses_cli(1)?);
+        let local = |port, model| CliAdapter::codex_local(port, model);
+        for (port, model) in [
+            (80, "test"),
+            (8080, ""),
+            (8080, "name\n--unsafe"),
+            (8080, "model?key"),
+        ] {
+            assert!(local(port, model).is_err());
+        }
+        for (port, model) in [(8080, "a"), (8080, "b:1"), (8081, "b:1")] {
+            db.register_cli_adapter(1, "codex", [2; 32], local(port, model)?)?;
+            assert!(!db.chat_uses_cli(1)?);
+            db.select_cli(1)?;
+            db.register_cli_adapter(1, "codex", [2; 32], local(port, model)?)?;
+            assert!(db.chat_uses_cli(1)?);
+            let saved = History::read_only(tmp.path())?;
+            assert_eq!(saved.cli_adapter(1)?, local(port, model)?);
+            assert!(saved.cli_scratch_root().is_err());
+        }
+        db.db
+            .execute_batch("UPDATE desktop_cli SET codex_local='invalid'")?;
+        assert!(db.cli_adapter(1).is_err());
+        db.register_cli_adapter(1, "review", [1; 32], CliAdapter::Review)?;
+        assert!(!db.chat_uses_cli(1)?);
+        Ok(())
+    }
+}

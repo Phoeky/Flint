@@ -1,0 +1,26 @@
+[package]
+name = "seed_heavy_db"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+flint-storage = { path = "../../crates/storage" }
+blake3 = "1.8.9"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[example]]
+name = "bench_fts5"
+test = true
+
+[[example]]
+name = "bench_sse"
+test = true
+
+[lints]
+workspace = true

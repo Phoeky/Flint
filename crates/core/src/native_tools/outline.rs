@@ -1,0 +1,563 @@
+//! A streaming, line-oriented index of declarations. Only names leave the scanner.
+use super::{
+    NativeToolContext, NativeToolError as Error, NativeToolKind, NativeToolResult, NativeTools,
+    OperationClass, PermissionAction, PermissionOperation, lock_parent, read_line_limited,
+};
+use std::{
+    io::{BufReader, Read},
+    path::Path,
+};
+
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LINE: usize = 16 * 1024;
+const MAX_NAME: usize = 160;
+const MAX_SYMBOLS: u64 = 500;
+
+impl NativeTools {
+    pub fn symbol_outline(
+        &mut self,
+        context: &NativeToolContext<'_>,
+        path: &Path,
+        max_symbols: u64,
+    ) -> Result<NativeToolResult, Error> {
+        context.check_active()?;
+        let _workspace = self.guard_workspace()?;
+        if !(1..=MAX_SYMBOLS).contains(&max_symbols) {
+            return Err(Error::InvalidInput("max_symbols must be between 1 and 500"));
+        }
+        let path = self.inspection_path(path, false)?;
+        let language = Language::for_path(&path)?;
+        let _parent = lock_parent(&path)?;
+        if !path.is_file() {
+            return Err(Error::InvalidInput(
+                "symbol_outline requires a regular file",
+            ));
+        }
+        let kind = NativeToolKind::SymbolOutline;
+        let operation = PermissionOperation::new(
+            OperationClass::ReadOnly,
+            vec![path.to_owned()],
+            false,
+            context.bind(kind, &max_symbols.to_le_bytes()),
+        );
+        let decision = self.evaluate(context, &operation)?;
+        if decision.action != PermissionAction::Allow {
+            return self.handle_decision(
+                context,
+                decision,
+                kind,
+                &path,
+                &[format!("max_symbols={max_symbols}")],
+            );
+        }
+        let file = self.open_verified_read(&path)?;
+        if self.evaluate(context, &operation)? != decision {
+            return Err(Error::TargetChanged);
+        }
+        self.consume_approval_if_required(context, decision.operation_fingerprint)?;
+        let mut input = BufReader::new(file.take(MAX_BYTES + 1));
+        let mut scanner = Scanner::new(language);
+        let mut line = Vec::new();
+        let mut output = String::from("line\tkind\tname\tlevel\n");
+        let mut count = 0;
+        let mut truncated = false;
+        for number in 1.. {
+            context.check_active()?;
+            line.clear();
+            let (read, oversized) = read_line_limited(&mut input, &mut line, MAX_LINE)?;
+            if read == 0 {
+                break;
+            }
+            if input.get_ref().limit() == 0 && input.buffer().is_empty() {
+                truncated = true;
+                break;
+            }
+            if oversized {
+                // We cannot infer the following lexical state across a missing line.
+                truncated = true;
+                break;
+            }
+            let text = std::str::from_utf8(&line)
+                .ok()
+                .filter(|s| !s.contains('\0'))
+                .ok_or(Error::InvalidInput("symbol_outline requires UTF-8 text"))?;
+            let text = text
+                .trim_end_matches(['\r', '\n'])
+                .trim_start_matches('\u{feff}');
+            let Some(symbol) = scanner.scan(number, text) else {
+                continue;
+            };
+            if count == max_symbols {
+                truncated = true;
+                break;
+            }
+            let Symbol {
+                line,
+                kind,
+                name,
+                level,
+            } = symbol;
+            let name = crate::stop_hook::redact_line(&name);
+            let end = name.floor_char_boundary(MAX_NAME);
+            truncated |= end < name.len();
+            let name = name[..end].replace(char::is_control, " ");
+            output.push_str(&format!("{line}\t{kind}\t{name}\t{level}\n"));
+            count += 1;
+        }
+        context.check_active()?;
+        output.push_str(&format!(
+            "[symbol_outline symbols={count} truncated={truncated}]"
+        ));
+        Ok(NativeToolResult::Completed {
+            output,
+            snapshot_id: None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Language {
+    Rust,
+    Dart,
+    Script,
+    Python,
+    Cpp,
+    Markdown,
+}
+
+impl Language {
+    fn for_path(path: &Path) -> Result<Self, Error> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        Ok(match ext.to_ascii_lowercase().as_str() {
+            "rs" => Self::Rust,
+            "dart" => Self::Dart,
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => Self::Script,
+            "py" | "pyi" => Self::Python,
+            "c" | "h" | "cc" | "cpp" | "hpp" | "cxx" | "hxx" => Self::Cpp,
+            "md" | "markdown" => Self::Markdown,
+            _ => return Err(Error::InvalidInput("unsupported symbol_outline file type")),
+        })
+    }
+}
+
+struct Symbol {
+    line: usize,
+    kind: &'static str,
+    name: String,
+    level: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Literal {
+    Escaped(&'static str),
+    RustRaw(usize),
+}
+
+impl Literal {
+    fn closing_len(self, text: &str) -> Option<usize> {
+        match self {
+            Self::Escaped(end) => text.starts_with(end).then_some(end.len()),
+            Self::RustRaw(hashes) => text
+                .strip_prefix('"')?
+                .as_bytes()
+                .get(..hashes)?
+                .iter()
+                .all(|&byte| byte == b'#')
+                .then_some(hashes + 1),
+        }
+    }
+}
+
+struct Scanner {
+    language: Language,
+    comments: usize,
+    multiline: Option<Literal>,
+    fence: Option<(char, usize)>,
+    braces: usize,
+    indents: Vec<usize>,
+    pending: Option<Symbol>,
+}
+
+impl Scanner {
+    fn new(language: Language) -> Self {
+        Self {
+            language,
+            comments: 0,
+            multiline: None,
+            fence: None,
+            braces: 0,
+            indents: Vec::new(),
+            pending: None,
+        }
+    }
+
+    fn scan(&mut self, line: usize, raw: &str) -> Option<Symbol> {
+        if self.language == Language::Markdown {
+            return self.heading(line, raw);
+        }
+        let code = self.code(raw);
+        let text = code.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let mut level = self.braces;
+        if self.language == Language::Python {
+            let indent = raw
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .fold(0, |n, b| if b == b'\t' { n + 8 - n % 8 } else { n + 1 });
+            while self
+                .indents
+                .last()
+                .is_some_and(|&previous| previous >= indent)
+            {
+                self.indents.pop();
+            }
+            level = self.indents.len();
+            self.indents.push(indent);
+        } else {
+            for byte in text.bytes() {
+                match byte {
+                    b'{' => self.braces += 1,
+                    b'}' => self.braces = self.braces.saturating_sub(1),
+                    _ => (),
+                }
+            }
+        }
+        // C/C++ and Dart frequently put the body on the next line.
+        if let Some(pending) = self.pending.take()
+            && text.starts_with(['{', '='])
+        {
+            return Some(pending);
+        }
+        let (kind, name) = match self.language {
+            Language::Rust => rust(text),
+            Language::Python => match after(text, "async") {
+                Some(rest) => Some(("async def", identifier(after(rest, "def")?)?)),
+                None => named(text, &["class", "def"]),
+            },
+            Language::Script => script(text),
+            Language::Dart => dart(text),
+            Language::Cpp => cpp(text),
+            Language::Markdown => unreachable!(),
+        }?;
+        let symbol = Symbol {
+            line,
+            kind,
+            name: name.to_owned(),
+            level,
+        };
+        if matches!(self.language, Language::Cpp | Language::Dart)
+            && kind == "function"
+            && !text.contains('{')
+            && !text.contains("=>")
+        {
+            self.pending = Some(symbol);
+            return None;
+        }
+        Some(symbol)
+    }
+
+    fn heading(&mut self, line: usize, raw: &str) -> Option<Symbol> {
+        let text = raw.trim_start_matches(' ');
+        if raw.len() - text.len() > 3 {
+            return None;
+        }
+        if let Some((marker, length)) = self.fence {
+            let rest = text.trim_start_matches(marker);
+            if text.len() - rest.len() >= length && rest.trim().is_empty() {
+                self.fence = None;
+            }
+            return None;
+        }
+        let first = text.chars().next()?;
+        if matches!(first, '~' | '`') {
+            let length = text.len() - text.trim_start_matches(first).len();
+            if length >= 3 {
+                self.fence = Some((first, length));
+            }
+            return None;
+        }
+        let rest = text.trim_start_matches('#');
+        let depth = text.len() - rest.len();
+        if !(1..=4).contains(&depth) || !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        let title = rest.trim();
+        let bare = title.trim_end_matches('#');
+        let name = if bare.ends_with([' ', '\t']) {
+            bare.trim_end()
+        } else {
+            title
+        };
+        (!name.is_empty()).then(|| Symbol {
+            line,
+            kind: "heading",
+            name: name.to_owned(),
+            level: depth - 1,
+        })
+    }
+
+    // Mask strings and comments before counting braces or matching keywords.
+    // Retain only lexical state across lines, never source text.
+    fn code(&mut self, mut text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let python = self.language == Language::Python;
+        while !text.is_empty() {
+            if let Some(literal) = self.multiline {
+                if let Some(len) = literal.closing_len(text) {
+                    self.multiline = None;
+                    text = &text[len..];
+                } else if matches!(literal, Literal::Escaped(_)) && text.starts_with('\\') {
+                    text = skip_char(&text[1..]);
+                } else {
+                    text = skip_char(text);
+                }
+            } else if self.comments > 0 {
+                if let Some(rest) = text.strip_prefix("*/") {
+                    self.comments -= 1;
+                    text = rest;
+                } else if matches!(self.language, Language::Rust | Language::Dart)
+                    && let Some(rest) = text.strip_prefix("/*")
+                {
+                    self.comments += 1;
+                    text = rest;
+                } else {
+                    text = skip_char(text);
+                }
+            } else if (python && text.starts_with('#')) || (!python && text.starts_with("//")) {
+                break;
+            } else if !python && text.starts_with("/*") {
+                self.comments = 1;
+                out.push(' ');
+                text = &text[2..];
+            } else if self.language == Language::Rust
+                && let Some(rest) = text.strip_prefix('r')
+                && let Some(body) = rest.trim_start_matches('#').strip_prefix('"')
+            {
+                self.multiline = Some(Literal::RustRaw(rest.len() - body.len() - 1));
+                text = body;
+                out.push(' ');
+            } else if self.language == Language::Rust && text.starts_with('"') {
+                self.multiline = Some(Literal::Escaped("\""));
+                text = &text[1..];
+                out.push(' ');
+            } else if matches!(self.language, Language::Dart | Language::Python)
+                && (text.starts_with("\"\"\"") || text.starts_with("'''"))
+            {
+                self.multiline = Some(Literal::Escaped(if text.starts_with('"') {
+                    "\"\"\""
+                } else {
+                    "'''"
+                }));
+                text = &text[3..];
+                out.push(' ');
+            } else if self.language == Language::Script && text.starts_with('`') {
+                self.multiline = Some(Literal::Escaped("`"));
+                text = &text[1..];
+                out.push(' ');
+            } else {
+                let mut chars = text.chars();
+                let Some(c) = chars.next() else { break };
+                text = chars.as_str();
+                if c == '\''
+                    && self.language == Language::Rust
+                    && text.starts_with(ident_char)
+                    && !skip_char(text).starts_with('\'')
+                {
+                    out.push(c); // lifetime
+                } else if matches!(c, '\'' | '"') {
+                    while let Some(next) = chars.next() {
+                        if next == c {
+                            break;
+                        }
+                        if next == '\\' {
+                            chars.next();
+                        }
+                    }
+                    text = chars.as_str();
+                    out.push(' ');
+                } else {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn skip_char(s: &str) -> &str {
+    let mut chars = s.chars();
+    chars.next();
+    chars.as_str()
+}
+
+type Declaration<'a> = (&'static str, &'a str);
+
+fn ident_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+fn identifier(s: &str) -> Option<&str> {
+    let end = s.find(|c| !ident_char(c)).unwrap_or(s.len());
+    (end > 0 && !s.as_bytes()[0].is_ascii_digit()).then_some(&s[..end])
+}
+
+fn after<'a>(s: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(keyword)?;
+    (!rest.starts_with(ident_char)).then(|| rest.trim_start())
+}
+
+fn skip<'a>(mut s: &'a str, modifiers: &[&str]) -> &'a str {
+    while let Some(rest) = modifiers.iter().find_map(|word| after(s, word)) {
+        s = rest;
+    }
+    s
+}
+
+fn named<'a>(s: &'a str, kinds: &[&'static str]) -> Option<Declaration<'a>> {
+    kinds.iter().find_map(|kind| {
+        let rest = after(s, kind)?;
+        Some((*kind, identifier(rest.strip_prefix("r#").unwrap_or(rest))?))
+    })
+}
+
+fn rust(s: &str) -> Option<Declaration<'_>> {
+    let mut s = after(s, "pub").unwrap_or(s);
+    if s.starts_with('(') {
+        s = s.split_once(')')?.1.trim_start();
+    }
+    s = skip(s, &["async", "unsafe", "extern", "default"]);
+    if let Some(rest) = after(s, "const") {
+        let rest = skip(rest, &["unsafe", "extern"]);
+        if after(rest, "fn").is_some() {
+            s = rest;
+        }
+    }
+    if let Some(mut rest) = after(s, "impl") {
+        if rest.starts_with('<') {
+            let mut depth = 0;
+            for (i, c) in rest.char_indices() {
+                if c == '<' {
+                    depth += 1;
+                }
+                if c == '>' {
+                    depth -= 1;
+                    if depth == 0 {
+                        rest = rest[i + 1..].trim_start();
+                        break;
+                    }
+                }
+            }
+        }
+        let target = rest
+            .split(['{', ';'])
+            .next()?
+            .split(" where ")
+            .next()?
+            .trim();
+        return (!target.is_empty()).then_some(("impl", target));
+    }
+    if let Some(rest) = s.strip_prefix("macro_rules!") {
+        return Some(("macro_rules!", identifier(rest.trim_start())?));
+    }
+    named(
+        s,
+        &[
+            "mod", "struct", "enum", "trait", "fn", "const", "type", "union", "static",
+        ],
+    )
+}
+
+fn script(s: &str) -> Option<Declaration<'_>> {
+    let exported = after(s, "export");
+    let s = skip(
+        exported.unwrap_or(s),
+        &["default", "declare", "abstract", "async"],
+    );
+    if let Some(rest) = after(s, "function") {
+        return Some((
+            "function",
+            identifier(rest.trim_start_matches('*').trim_start())?,
+        ));
+    }
+    if let Some(rest) = after(s, "const")
+        && let Some(declaration) = named(rest, &["enum"])
+    {
+        return Some(declaration);
+    }
+    if exported.is_some()
+        && let Some(declaration) = named(s, &["const"])
+    {
+        return Some(declaration);
+    }
+    named(s, &["class", "interface", "type", "enum"])
+}
+
+fn dart(s: &str) -> Option<Declaration<'_>> {
+    let s = skip(
+        s,
+        &[
+            "abstract",
+            "base",
+            "final",
+            "interface",
+            "sealed",
+            "static",
+            "external",
+        ],
+    );
+    if let Some(rest) = s.strip_prefix("mixin class ") {
+        return Some(("class", identifier(rest.trim_start())?));
+    }
+    if let Some(rest) = s.strip_prefix("extension type ") {
+        return Some(("extension", identifier(rest.trim_start())?));
+    }
+    if let Some(declaration) = named(s, &["class", "mixin", "extension", "enum", "typedef"]) {
+        return Some(declaration);
+    }
+    if let Some((_, rest)) = s.split_once(" get ") {
+        return Some(("get", identifier(rest.trim_start())?));
+    }
+    function(s, true)
+}
+
+fn cpp(mut s: &str) -> Option<Declaration<'_>> {
+    if s.starts_with("template")
+        && let Some((_, tail)) = s.split_once('>')
+    {
+        s = tail.trim_start();
+    }
+    let s = skip(s, &["inline", "typedef"]);
+    if let Some(rest) = after(s, "enum") {
+        return Some(("enum", identifier(skip(rest, &["class", "struct"]))?));
+    }
+    named(s, &["namespace", "class", "struct", "union"]).or_else(|| function(s, false))
+}
+
+fn function(s: &str, dart: bool) -> Option<Declaration<'_>> {
+    let (head, body) = s.split_once('(')?;
+    let mut head = head.trim_end();
+    if head.contains(['=', ';', '{', '}', '#', '.'])
+        || head.starts_with('[')
+        || [
+            "return", "throw", "new", "await", "else", "case", "if", "for", "while", "switch",
+            "catch", "do", "assert",
+        ]
+        .iter()
+        .any(|word| after(head, word).is_some())
+    {
+        return None;
+    }
+    if body.contains(';') && !body.contains('{') && (!dart || !body.contains("=>")) {
+        return None;
+    }
+    if head.ends_with('>') {
+        head = head.rsplit_once('<')?.0.trim_end();
+    }
+    let name = head.rsplit(|c| !ident_char(c)).next()?;
+    Some(("function", identifier(name)?))
+}

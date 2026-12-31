@@ -1,0 +1,740 @@
+//! One trusted engine, one bound session, one execution
+//! owner. The public backend trait never accepts a path, program or endpoint.
+use super::{Admitted, ByokAskRunner, Meter};
+use crate::{ExecutionError, ExecutionWorker, Result, SessionHistory};
+use flint_core::{
+    ApiKey, ByokClient, CancellationToken, ChatMessage, ChatRequest, CostConversion, MessageRole,
+    PriceBook, ProviderFormat,
+};
+use flint_protocol::{
+    AgentBackend, AgentMode, BackendCapabilities, BackendControl, BackendError, BackendFuture,
+    EngineKind, EventStream, ModelRole, SessionCursor, StartTask,
+};
+use flint_storage::HistoryError;
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+
+mod cli;
+pub(crate) use cli::capabilities as cli_capabilities;
+mod harness;
+mod reader;
+mod summary;
+use reader::Reader;
+
+/// Trusted bootstrap only. No wire deserialization or debug dump of this route.
+pub struct AskConfig {
+    pub format: ProviderFormat,
+    pub endpoint: String,
+    pub api_key: ApiKey,
+    pub provider: String,
+    pub model: String,
+    pub role: ModelRole,
+    pub system: Option<String>,
+    pub reasoning_effort: Option<flint_protocol::ReasoningEffort>,
+    pub max_tokens: u32,
+    pub timeout: Duration,
+    pub context_limit: Option<u32>,
+    pub pricing: Option<AskPricing>,
+}
+
+pub struct AskPricing {
+    pub book: PriceBook,
+    pub conversion: CostConversion,
+}
+
+/// Both routes are resolved from one settings snapshot before admitting a turn.
+pub(crate) struct TurnRoutes {
+    pub chat_id: Option<u32>,
+    pub mcp: crate::desktop::Registrations,
+    pub rules: Vec<flint_core::PrefixEntry>,
+    pub images: Vec<flint_storage::TurnImage>,
+    pub primary: AskConfig,
+    pub summarizer: Option<AskConfig>,
+    pub executor: Option<AskConfig>,
+}
+
+impl AskConfig {
+    // Match the conservative byte estimate used by TurnBudget. Keep actual
+    // provider usage and the advertised context limit untouched for billing.
+    fn input_capacity(&self) -> usize {
+        self.context_limit.map_or(128 * 1024, |limit| {
+            (limit.saturating_sub(self.max_tokens) as usize)
+                .min(flint_storage::History::MAX_CONTEXT_BYTES)
+        })
+    }
+
+    fn brief_tokens(&self) -> u32 {
+        let thinking = match self.format {
+            ProviderFormat::Anthropic
+            | ProviderFormat::Gemini
+            | ProviderFormat::OpenAiResponses => {
+                self.reasoning_effort.map_or(0, flint_core::thinking_budget)
+            }
+            ProviderFormat::OpenAiCompatible => 0,
+        };
+        self.max_tokens.min(1024 + thinking)
+    }
+
+    fn meter(&self, chat: &ChatRequest, now: u64) -> Result<Meter<'_>> {
+        let terms = self.pricing.as_ref().and_then(|pricing| {
+            pricing
+                .book
+                .select(&chat.provider, &chat.model, now)
+                .map(|prices| (prices, &pricing.conversion))
+        });
+        Ok(Meter::prepare(chat, self.context_limit, terms)?)
+    }
+
+    fn chat(&self, task: &StartTask) -> ChatRequest {
+        let session = &task.session_id;
+        ChatRequest {
+            format: self.format,
+            endpoint: self.endpoint.clone(),
+            api_key: self.api_key.clone(),
+            request_id: format!("ask:{}:{session}:{}", session.len(), task.turn_id),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            role: self.role.clone(),
+            system: self.system.clone(),
+            reasoning_effort: self.reasoning_effort,
+            messages: vec![ChatMessage::new(MessageRole::User, &task.prompt)],
+            max_tokens: self.max_tokens,
+        }
+    }
+}
+
+type Admission = std::result::Result<u64, BackendError>;
+
+struct Job {
+    task: StartTask,
+    cancellation: CancellationToken,
+    admitted: oneshot::Sender<Admission>,
+    approval: harness::Inbox,
+    trim: harness::Trim,
+}
+
+struct Active {
+    task_id: String,
+    cancellation: CancellationToken,
+    approval: harness::Port,
+    trim: harness::Trim,
+}
+
+type Slot = Arc<Mutex<Option<Active>>>;
+
+pub(crate) enum Engine {
+    Byok(Box<TurnRoutes>),
+    Cli {
+        directory: PathBuf,
+        digest: [u8; 32],
+        kind: flint_storage::CliAdapter,
+    },
+}
+
+pub struct SessionBackend {
+    history: SessionHistory,
+    session: String,
+    store: PathBuf,
+    active: Slot,
+    jobs: mpsc::Sender<Job>,
+    changes: watch::Receiver<Option<u64>>,
+    readers: Arc<Semaphore>,
+    worker: thread::JoinHandle<Result<()>>,
+    workspace: bool,
+    cli: bool,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn unavailable() -> BackendError {
+    BackendError::Unavailable {
+        reason: "Ask owner or reader unavailable".into(),
+    }
+}
+
+fn rejected() -> BackendError {
+    BackendError::Rejected {
+        reason: "invalid or conflicting Ask request".into(),
+    }
+}
+
+impl SessionBackend {
+    /// Take the same OS lock and run the same interruption recovery as the
+    /// sandbox owner. No DB operations or blocking waits on the caller's runtime.
+    pub async fn open(store: &Path, session: &str, config: AskConfig) -> Result<Self> {
+        Self::open_owner(
+            store,
+            session,
+            Engine::Byok(Box::new(TurnRoutes {
+                chat_id: None,
+                primary: config,
+                mcp: Default::default(),
+                rules: Vec::new(),
+                images: Vec::new(),
+                summarizer: None,
+                executor: None,
+            })),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Desktop retains the execution lock across all its single-turn writers.
+    pub(crate) async fn open_chat(
+        owner: &ExecutionWorker,
+        session: &str,
+        engine: Engine,
+        workspace: Option<PathBuf>,
+        output: flint_cli_host::Capture,
+    ) -> Result<Self> {
+        Self::open_owner(
+            &owner.store,
+            session,
+            engine,
+            Some((Arc::clone(&owner._owner), output)),
+            workspace,
+        )
+        .await
+    }
+
+    pub(crate) fn trim_tools(&self) -> Result<u32> {
+        let active = self.active.lock().map_err(|_| ExecutionError::Worker)?;
+        active.as_ref().map_or(Ok(0), |job| job.trim.request())
+    }
+
+    pub(crate) fn busy(&self) -> Result<bool> {
+        if self.worker.is_finished() {
+            return Ok(false);
+        }
+        Ok(self
+            .active
+            .lock()
+            .map_err(|_| ExecutionError::Worker)?
+            .is_some())
+    }
+
+    async fn open_owner(
+        store: &Path,
+        session: &str,
+        engine: Engine,
+        desktop: Option<(Arc<crate::ExecutionLock>, flint_cli_host::Capture)>,
+        workspace: Option<PathBuf>,
+    ) -> Result<Self> {
+        let cli = matches!(engine, Engine::Cli { .. });
+        if !valid_id(session) || cli && (desktop.is_none() || workspace.is_none()) {
+            return Err(ExecutionError::State);
+        }
+        if let Engine::Byok(routes) = &engine {
+            let config = &routes.primary;
+            if config.max_tokens == 0
+                || config.context_limit == Some(0)
+                || config.timeout.is_zero()
+                || config.timeout > Duration::from_secs(3600)
+            {
+                return Err(ExecutionError::State);
+            }
+        }
+        let store = store.to_owned();
+        let worker_session = session.to_owned();
+        let (jobs, mut queue) = mpsc::channel(1);
+        let (notify, changes) = watch::channel(None);
+        let (ready, started) = oneshot::channel();
+        let active = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&active);
+        let has_workspace = workspace.is_some();
+        let worker = thread::Builder::new()
+            .name("flint-ask".into())
+            .spawn(move || {
+                let (desktop_lock, output) = desktop.unzip();
+                let output = output.map(Arc::new);
+                let chat = desktop_lock.is_some();
+                let mut owner = match desktop_lock {
+                    Some(lock) => ExecutionWorker {
+                        history: flint_storage::History::open(&store)?,
+                        store,
+                        interrupted: 0,
+                        _owner: lock,
+                    },
+                    None => ExecutionWorker::acquire(&store)?,
+                };
+                let runner = match engine {
+                    Engine::Byok(routes) => {
+                        Runner::Byok(ByokAskRunner::new(ByokClient::new()?), routes)
+                    }
+                    Engine::Cli {
+                        directory,
+                        digest,
+                        kind,
+                    } => Runner::Cli(cli::Adapter {
+                        directory,
+                        digest,
+                        kind,
+                    }),
+                };
+                if ready.send(owner.store.clone()).is_err() {
+                    return Ok(());
+                }
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    while let Some(job) = queue.blocking_recv() {
+                        run_job(
+                            &mut owner,
+                            &runner,
+                            job,
+                            &slot,
+                            &notify,
+                            output.as_ref().map(|output| DesktopTurn {
+                                output,
+                                workspace: workspace.as_deref(),
+                            }),
+                        )?;
+                        if chat {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }));
+                if chat {
+                    // Never recover or revoke approvals belonging to another live session.
+                    if !matches!(result, Ok(Ok(()))) {
+                        owner
+                            .history
+                            .interrupt_chat(&worker_session, crate::now_ms()?)
+                            .map_err(ExecutionError::WorkerRecovery)?;
+                    }
+                } else {
+                    owner
+                        .history
+                        .disconnect_execution_approvals(crate::now_ms()?)
+                        .map_err(ExecutionError::WorkerRecovery)?;
+                }
+                notify.send_replace(Some(owner.history.event_head(&worker_session)?));
+                result.map_err(|_| ExecutionError::Worker)?
+            })?;
+        let Ok(store) = started.await else {
+            join(worker).await?;
+            return Err(ExecutionError::Worker);
+        };
+        Ok(Self {
+            history: SessionHistory::bind(&store, session)?,
+            session: session.to_owned(),
+            store,
+            jobs,
+            changes,
+            active,
+            readers: Arc::new(Semaphore::new(8)),
+            worker,
+            workspace: has_workspace,
+            cli,
+        })
+    }
+
+    pub fn history(&self) -> &SessionHistory {
+        &self.history
+    }
+
+    /// Cancel outstanding work and wait for publication and owner release.
+    /// A turn that already sealed its outcome finishes publishing that outcome.
+    pub async fn cancel_and_shutdown(self) -> Result<()> {
+        let cancellation = self.cancel_active();
+        self.shutdown().await?;
+        cancellation
+    }
+
+    pub(crate) fn cancel_active(&self) -> Result<()> {
+        self.active
+            .lock()
+            .map_err(|_| ExecutionError::Worker)
+            .map(|slot| {
+                if let Some(active) = slot.as_ref() {
+                    active.cancellation.cancel();
+                }
+            })
+    }
+
+    /// Drain accepted work, propagate background failure and release the owner lock.
+    pub async fn shutdown(self) -> Result<()> {
+        drop(self.jobs);
+        let result = self.history.shutdown().await;
+        join(self.worker).await?;
+        result
+    }
+
+    fn reader(&self) -> std::result::Result<Reader, BackendError> {
+        let permit = Arc::clone(&self.readers)
+            .try_acquire_owned()
+            .map_err(|_| unavailable())?;
+        Ok(Reader::new(
+            self.store.clone(),
+            self.session.clone(),
+            self.changes.clone(),
+            permit,
+        ))
+    }
+
+    fn submit(
+        &self,
+        task: StartTask,
+    ) -> std::result::Result<oneshot::Receiver<Admission>, BackendError> {
+        let mut slot = self.active.lock().map_err(|_| unavailable())?;
+        if slot.is_some() {
+            return Err(unavailable());
+        }
+        let cancellation = CancellationToken::new();
+        let (port, approval) = harness::approval_channel();
+        let trim = harness::Trim::default();
+        let active = Active {
+            trim: trim.clone(),
+            task_id: task.task_id.clone(),
+            cancellation: cancellation.clone(),
+            approval: port,
+        };
+        let (admitted, reply) = oneshot::channel();
+        self.jobs
+            .try_send(Job {
+                trim,
+                task,
+                cancellation,
+                admitted,
+                approval,
+            })
+            .map_err(|_| unavailable())?;
+        *slot = Some(active);
+        Ok(reply)
+    }
+}
+
+async fn join(worker: thread::JoinHandle<Result<()>>) -> Result<()> {
+    tokio::task::spawn_blocking(move || worker.join())
+        .await
+        .map_err(|_| ExecutionError::Worker)?
+        .map_err(|_| ExecutionError::Worker)?
+}
+
+struct DesktopTurn<'a> {
+    output: &'a Arc<flint_cli_host::Capture>,
+    workspace: Option<&'a Path>,
+}
+
+enum Runner {
+    Byok(ByokAskRunner, Box<TurnRoutes>),
+    Cli(cli::Adapter),
+}
+
+fn run_job(
+    owner: &mut ExecutionWorker,
+    runner: &Runner,
+    job: Job,
+    slot: &Slot,
+    notify: &watch::Sender<Option<u64>>,
+    desktop: Option<DesktopTurn<'_>>,
+) -> Result<()> {
+    let (runner, routes) = match runner {
+        Runner::Cli(adapter) => {
+            return cli::run(
+                owner,
+                job,
+                slot,
+                notify,
+                desktop.ok_or(ExecutionError::State)?,
+                adapter,
+            );
+        }
+        Runner::Byok(runner, routes) => (runner, routes),
+    };
+    let include_context = desktop.is_some();
+    let Job {
+        trim,
+        task,
+        cancellation,
+        admitted,
+        approval,
+    } = job;
+    let seal = || {
+        slot.lock()
+            .map_err(|_| ExecutionError::Worker)?
+            .take()
+            .ok_or(ExecutionError::State)?;
+        Ok(())
+    };
+    let config = &routes.primary;
+    let mut chat = config.chat(&task);
+    chat.messages
+        .last_mut()
+        .ok_or(ExecutionError::State)?
+        .attach_images(&routes.images)?;
+    let mut allowance = summary::Allowance::new(config.timeout);
+    // Classify the selected root before admission and any network wait,
+    // including a background summary. Provision Git only if tools are needed.
+    let workspace = desktop
+        .as_ref()
+        .and_then(|chat| chat.workspace)
+        .map(|root| -> Result<_> {
+            let tools =
+                flint_core::NativeTools::open(root, flint_storage::History::open(&owner.store)?)?;
+            tools.verify_root(root)?;
+            Ok((harness::Workspace::select(root, task.mode), tools))
+        })
+        .transpose()?;
+    let capacity = config.input_capacity();
+    let batch = if let (true, Some(route)) = (include_context, &routes.summarizer) {
+        summary::prepare(&owner.history, &task, route, capacity)?
+    } else {
+        None
+    };
+    if include_context {
+        summary::attach(
+            &mut chat,
+            owner
+                .history
+                .chat_context_for_turn(&task.session_id, capacity)?,
+            routes,
+        );
+    }
+    let now = crate::now_ms()?;
+    let executor = routes
+        .executor
+        .as_ref()
+        .map(|route| {
+            route
+                .meter(&route.chat(&task), now)
+                .map(|meter| (route, meter))
+        })
+        .transpose();
+    let (Ok(meter), Ok(executor)) = (config.meter(&chat, now), executor) else {
+        seal()?;
+        drop(admitted.send(Err(rejected())));
+        return Ok(());
+    };
+    let mut writer = match owner.history.start_routed_ask(
+        (&task.session_id, routes.chat_id),
+        &task.task_id,
+        &task.turn_id,
+        (&task.prompt, &routes.images),
+        &meter.initial,
+        now,
+    ) {
+        Ok(writer) => writer,
+        Err(error) => {
+            seal()?;
+            let error = match error {
+                HistoryError::Invalid(_) | HistoryError::UsageIdentity => rejected(),
+                _ => unavailable(),
+            };
+            // A caller can abandon the start future; it no longer needs a reply.
+            drop(admitted.send(Err(error)));
+            return Ok(());
+        }
+    };
+    let first = writer.first_sequence().ok_or(ExecutionError::State)?;
+    // Once committed the owner runs independently of the initiating reader.
+    drop(admitted.send(Ok(first)));
+    let summary = (|| -> Result<()> {
+        if let (Some(route), Some(batch)) = (&routes.summarizer, batch) {
+            summary::Job {
+                task: &task,
+                route,
+                routes,
+                capacity,
+                cancellation: &cancellation,
+                client: &runner.client,
+                notify,
+                store: &owner.store,
+            }
+            .run(batch, &mut writer, &mut chat, &mut allowance)?;
+        }
+        Ok(())
+    })();
+    // Serialize once on this blocking owner. The exact bytes reserved for
+    // a plain chat are sent unchanged, including large image parts.
+    let prepared = summary.and_then(|()| -> Result<_> {
+        if workspace.is_some() {
+            return Ok(None);
+        }
+        let step =
+            chat.prepare_step(&flint_core::ToolConversation::new(chat.format), None, false)?;
+        if include_context
+            && !allowance.budget.reserve(
+                meter.initial.cost.as_ref(),
+                step.bytes(),
+                chat.max_tokens,
+            )?
+        {
+            return Err(flint_core::ByokError::BudgetExceeded.into());
+        }
+        Ok(Some(step))
+    });
+    let plain = match prepared {
+        Ok(step) => step,
+        Err(error) => {
+            seal()?;
+            let outcome = super::failure_outcome(&error);
+            writer.finish(outcome, crate::now_ms()?)?;
+            notify.send_replace(None);
+            return match error {
+                ExecutionError::Byok(_) => Ok(()),
+                error => Err(error),
+            };
+        }
+    };
+    if let Some((workspace, tools)) = workspace {
+        let result = harness::run(
+            harness::Turn {
+                allowance,
+                trim,
+                output: desktop.ok_or(ExecutionError::State)?.output,
+                workspace,
+                store: &owner.store,
+                task: &task,
+                rules: &routes.rules,
+                mcp: &routes.mcp,
+                config,
+                executor,
+                chat,
+                approval,
+                client: &runner.client,
+                writer,
+                meter: &meter,
+                cancellation,
+                notify,
+            },
+            tools,
+            seal,
+        );
+        return match result {
+            Err(ExecutionError::Byok(_)) => Ok(()),
+            result => result,
+        };
+    }
+    match runner.run_admitted(
+        Admitted {
+            writer,
+            meter: &meter,
+        },
+        Ok(plain.ok_or(ExecutionError::State)?),
+        allowance
+            .deadline
+            .saturating_duration_since(std::time::Instant::now()),
+        cancellation,
+        |_| {
+            notify.send_replace(None);
+            Ok(())
+        },
+        seal,
+    ) {
+        // The runner already committed a sanitized failure and the terminal state.
+        Ok(_) | Err(ExecutionError::Byok(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+impl AgentBackend for SessionBackend {
+    fn capabilities(&self) -> BackendCapabilities {
+        if self.cli {
+            return cli::capabilities();
+        }
+        BackendCapabilities {
+            kind: EngineKind::Byok,
+            modes: if self.workspace {
+                vec![
+                    AgentMode::Ask,
+                    AgentMode::Plan,
+                    AgentMode::SandboxAuto,
+                    AgentMode::FullAuto,
+                ]
+            } else {
+                vec![AgentMode::Ask]
+            },
+            can_pause: false,
+            can_resume: false,
+            can_intercept_effects: self.workspace,
+        }
+    }
+
+    fn start(&self, request: StartTask) -> BackendFuture<'_, EventStream> {
+        Box::pin(async move {
+            if !self.capabilities().supports(request.mode) {
+                return Err(BackendError::Unsupported {
+                    capability: "only Ask is supported".into(),
+                });
+            }
+            if request.session_id != self.session
+                || !valid_id(&request.task_id)
+                || !valid_id(&request.turn_id)
+                || request.prompt.len() > 64 * 1024
+                || request.prompt.trim().is_empty()
+            {
+                return Err(rejected());
+            }
+            let reader = self.reader()?;
+            let first = self.submit(request)?.await.map_err(|_| unavailable())??;
+            Ok(reader.for_turn(first))
+        })
+    }
+
+    fn subscribe(&self, cursor: SessionCursor) -> BackendFuture<'_, EventStream> {
+        Box::pin(async move {
+            if cursor.session_id != self.session {
+                return Err(rejected());
+            }
+            self.reader()?
+                .for_session(cursor.after.map_or(0, |value| value.0))
+                .await
+        })
+    }
+
+    fn control(&self, command: BackendControl) -> BackendFuture<'_, ()> {
+        Box::pin(async move {
+            if matches!(command, BackendControl::Reply { .. }) && !self.workspace {
+                return Err(BackendError::Unsupported {
+                    capability: "approval control requires a workspace harness".into(),
+                });
+            }
+            let task_id = match &command {
+                BackendControl::Cancel { task_id } | BackendControl::Reply { task_id, .. } => {
+                    task_id
+                }
+                _ => {
+                    return Err(BackendError::Unsupported {
+                        capability: "unsupported task control".into(),
+                    });
+                }
+            };
+            let slot = self.active.lock().map_err(|_| unavailable())?;
+            let active = slot
+                .as_ref()
+                .filter(|active| &active.task_id == task_id)
+                .ok_or_else(rejected)?;
+            if self.jobs.is_closed() {
+                return Err(unavailable());
+            }
+            match command {
+                BackendControl::Cancel { .. } => {
+                    active.cancellation.cancel();
+                    Ok(())
+                }
+                BackendControl::Reply {
+                    request_id,
+                    approved,
+                    ..
+                } => active
+                    .approval
+                    .reply(&request_id, approved)
+                    .map_err(|_| rejected()),
+                _ => Err(rejected()),
+            }
+        })
+    }
+}

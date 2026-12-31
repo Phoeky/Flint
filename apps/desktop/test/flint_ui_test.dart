@@ -1,0 +1,3409 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flint/generated/protocol.dart';
+import 'package:flint/ipc/history_pipe.dart';
+import 'package:flint/ipc/session_feed.dart';
+import 'package:flint/main.dart';
+import 'package:flint/session_controller.dart';
+import 'package:flint/ui/choice_prompt.dart';
+import 'package:flint/ui/composer.dart';
+import 'package:flint/ui/inspector.dart';
+import 'package:flint/ui/markdown.dart';
+import 'package:flint/ui/primitives.dart';
+import 'package:flint/ui/settings.dart';
+import 'package:flint/ui/shell.dart';
+import 'package:flint/ui/sidebar.dart';
+import 'package:flint/ui/tokens.dart';
+import 'package:flint/ui/transcript.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart' hide StepState;
+
+DesktopSettings _sampleSettings({bool withPlanner = true}) => DesktopSettings(
+  providers: const [
+    ProviderConfig(
+      id: 'ds',
+      name: 'DeepSeek',
+      format: ByokFormat.openAiCompatible,
+      baseUrl: 'https://api.deepseek.com/v1',
+      enabled: true,
+    ),
+    ProviderConfig(
+      id: 'oa',
+      name: 'OpenAI',
+      format: ByokFormat.openAiCompatible,
+      baseUrl: 'https://api.openai.com/v1',
+      enabled: true,
+    ),
+  ],
+  models: const [
+    ModelConfig(
+      providerId: 'ds',
+      modelId: 'deepseek-chat',
+      displayName: 'DeepSeek V4',
+      contextLimit: 1000000,
+      supportsReasoning: true,
+      customPricing: false,
+      multiplier: '1',
+      enabled: true,
+    ),
+    ModelConfig(
+      providerId: 'oa',
+      modelId: 'gpt-5.4',
+      displayName: 'GPT-5.4 Architect',
+      contextLimit: 400000,
+      supportsReasoning: true,
+      customPricing: false,
+      multiplier: '1',
+      enabled: true,
+    ),
+  ],
+  routing: RoleRouting(
+    planner: withPlanner
+        ? const ModelRef(
+            providerId: 'oa',
+            modelId: 'gpt-5.4',
+            reasoningEffort: ReasoningEffort.high,
+          )
+        : null,
+    executor: const ModelRef(
+      providerId: 'ds',
+      modelId: 'deepseek-chat',
+      reasoningEffort: ReasoningEffort.medium,
+    ),
+  ),
+  leftWidth: 248,
+  rightWidth: 340,
+);
+
+SessionController _makeController({
+  String id = 's-1',
+  String label = '测试会话',
+  Future<DesktopReply> Function(DesktopCommand)? command,
+}) => SessionController(
+  label,
+  SessionFeed(HistoryPipe.desktop, SessionCursor(sessionId: id)),
+  command: command,
+);
+
+EventDelta _evt(
+  String sessionId,
+  int seq,
+  Payload payload, {
+  String taskId = 'task-1',
+  String turnId = 'turn-1',
+  int tsMs = 1000,
+}) => EventDelta(
+  eventId: 'e-$seq',
+  sessionId: sessionId,
+  taskId: taskId,
+  turnId: turnId,
+  sequence: WireU64('$seq'),
+  timestamp: WireU64('$tsMs'),
+  payload: payload,
+);
+
+DesktopReplySessions _cliSessions({bool cli = false}) => DesktopReplySessions(
+  settings: _sampleSettings(withPlanner: false),
+  workspaces: const [
+    Workspace(
+      workspaceId: 1,
+      name: '测试项目',
+      rootPath: r'D:\fixture',
+      cli: BackendCapabilities(
+        kind: EngineKind.cli,
+        modes: [AgentMode.ask],
+        canPause: false,
+        canResume: false,
+        canInterceptEffects: false,
+      ),
+    ),
+  ],
+  sessions: [
+    ChatSession(
+      sessionId: 'a',
+      label: '项目问答',
+      after: WireU64('0'),
+      workspaceId: 1,
+      cli: cli ? true : null,
+    ),
+    ChatSession(sessionId: 'b', label: '普通问答', after: WireU64('0')),
+  ],
+);
+
+Future<void> _pumpShell(
+  WidgetTester tester,
+  Future<DesktopReply> Function(DesktopCommand) command,
+) async {
+  await tester.binding.setSurfaceSize(const Size(1280, 820));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: buildFlintTheme(Brightness.light),
+      home: FlintShell(dark: false, onToggleTheme: () {}, command: command),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<SessionController> _pumpWorkflow(
+  WidgetTester tester,
+  List<Payload> events, {
+  List<HistoryArtifact> artifacts = const [],
+  bool running = false,
+}) async {
+  final controller = _makeController();
+  addTearDown(controller.dispose);
+  controller.synchronize(
+    HistoryPage(
+      sessionId: 's-1',
+      turns: [
+        HistoryTurn(
+          number: 1,
+          userText: '检查改动',
+          assistantText: '',
+          askState: AskState.streaming,
+          taskId: 'task-1',
+          turnId: 'turn-1',
+          artifacts: artifacts,
+        ),
+      ],
+    ),
+  );
+  var sequence = 0;
+  for (final payload in [
+    const PayloadTaskStateChanged(state: TaskState.running),
+    ...events,
+    if (!running) const PayloadTaskStateChanged(state: TaskState.completed),
+  ]) {
+    controller.accept(_evt('s-1', ++sequence, payload));
+  }
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: buildFlintTheme(Brightness.light),
+      home: Scaffold(
+        body: FlintTranscript(session: controller, bottomPadding: 0),
+      ),
+    ),
+  );
+  if (running) {
+    await tester.pump();
+  } else {
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('用时'));
+    await tester.pumpAndSettle();
+  }
+  return controller;
+}
+
+void main() {
+  testWidgets('Workflow keeps the streaming thought collapsible at the end', (
+    tester,
+  ) async {
+    final controller = await _pumpWorkflow(tester, [
+      PayloadThinkingDelta(text: '阅读长段落。' * 800),
+    ], running: true);
+    await tester.tap(find.text('正在思考…'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final body = find.byType(FlintMarkdown);
+    final scroll = Scrollable.of(tester.element(body));
+    final viewport = find.byWidget(scroll.widget);
+    final title = find.text('正在思考…');
+    final top = tester.getTopLeft(title).dy;
+    expect(scroll.position.maxScrollExtent, greaterThan(1000));
+    await tester.drag(viewport, const Offset(0, -260));
+    await tester.pump();
+    expect(scroll.position.pixels, greaterThan(0));
+    expect(tester.getTopLeft(title).dy, closeTo(top, 1));
+    final offset = scroll.position.pixels;
+    controller.accept(
+      _evt('s-1', 3, const PayloadThinkingDelta(text: '\n\n末段')),
+    );
+    await tester.pump();
+    expect(scroll.position.pixels, offset);
+    scroll.position.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    expect(find.text('末段').hitTestable(), findsOneWidget);
+    expect(tester.getTopLeft(title).dy, closeTo(top, 1));
+    expect(find.text('收起').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('收起'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(body, findsNothing);
+    expect(find.text('收起'), findsNothing);
+    expect(title.hitTestable(), findsOneWidget);
+    expect(scroll.position.pixels, 0);
+  });
+
+  testWidgets(
+    'Workflow thought header toggles by keyboard and reports its state',
+    (tester) async {
+      final body = '检查每一段内容。' * 300;
+      await _pumpWorkflow(tester, [PayloadThinkingDelta(text: body)]);
+      final label = '思考过程 · ${body.length} 字';
+      final title = find.text(label);
+      void expectHeader(bool expanded) {
+        expect(
+          tester.getSemantics(title),
+          isSemantics(
+            label: label,
+            isButton: true,
+            hasTapAction: true,
+            isFocusable: true,
+            isFocused: true,
+            hasExpandedState: true,
+            isExpanded: expanded,
+          ),
+        );
+      }
+
+      // Start from the transcript's own selectable text, then tab into the header.
+      await tester.tap(find.text('检查改动'));
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+      expectHeader(false);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expectHeader(true);
+      final scroll = Scrollable.of(tester.element(find.byType(FlintMarkdown)));
+      expect(scroll.position.maxScrollExtent, greaterThan(0));
+      scroll.position.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(title.hitTestable(), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pumpAndSettle();
+      expectHeader(false);
+      expect(find.byType(FlintMarkdown), findsNothing);
+    },
+  );
+
+  testWidgets('Workflow selection copies only the expanded thought body', (
+    tester,
+  ) async {
+    const body = '展开后可以复制正文';
+    await _pumpWorkflow(tester, const [PayloadThinkingDelta(text: body)]);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    Future<void> copyAll() async {
+      await tester.tap(find.text('检查改动'));
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+    }
+
+    await tester.tap(find.textContaining('思考过程'));
+    await tester.pumpAndSettle();
+    await copyAll();
+    expect(copied, contains(body));
+    expect(copied, isNot(contains('收起')));
+    expect(copied, isNot(contains('思考过程')));
+    await tester.tap(find.text('收起'));
+    await tester.pumpAndSettle();
+    await copyAll();
+    expect(copied, contains('检查改动'));
+    expect(copied, isNot(contains(body)));
+  });
+
+  testWidgets('Workflow pins each thought only within its own section', (
+    tester,
+  ) async {
+    final first = '第一段内容。' * 400;
+    final second = '第二段内容。' * 500;
+    await _pumpWorkflow(tester, [
+      PayloadThinkingDelta(text: first),
+      const PayloadToolStarted(
+        callId: 'read',
+        tool: 'read_file',
+        detail: 'a.txt',
+      ),
+      const PayloadToolCompleted(callId: 'read', success: true),
+      PayloadThinkingDelta(text: second),
+      const PayloadToolStarted(callId: 'list', tool: 'list_dir'),
+      PayloadToolCompleted(
+        callId: 'list',
+        success: true,
+        output: InlineText('目录内容'),
+      ),
+    ]);
+    final firstTitle = find.text('思考过程 · ${first.length} 字');
+    final secondTitle = find.text('思考过程 · ${second.length} 字');
+    await tester.tap(secondTitle);
+    await tester.pumpAndSettle();
+    await tester.tap(firstTitle);
+    await tester.pumpAndSettle();
+    final scroll = Scrollable.of(
+      tester.element(find.byType(FlintMarkdown).first),
+    );
+    final viewport = find.byWidget(scroll.widget);
+    expect(
+      find.descendant(of: viewport, matching: find.byType(Scrollable)),
+      findsNothing,
+    );
+    final top = tester.getTopLeft(viewport).dy;
+    final middle = find.text('已读取 1 项');
+    scroll.position.jumpTo(scroll.position.maxScrollExtent * 0.2);
+    await tester.pumpAndSettle();
+    expect(firstTitle.hitTestable(), findsOneWidget);
+    expect(secondTitle.hitTestable(), findsNothing);
+    scroll.position.jumpTo(
+      scroll.position.pixels + tester.getTopLeft(middle).dy - top,
+    );
+    await tester.pumpAndSettle();
+    expect(firstTitle.hitTestable(), findsNothing);
+    expect(middle.hitTestable(), findsOneWidget);
+    await tester.tap(middle);
+    await tester.pumpAndSettle();
+    expect(find.text('a.txt').hitTestable(), findsOneWidget);
+    scroll.position.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(firstTitle.hitTestable(), findsNothing);
+    expect(secondTitle.hitTestable(), findsOneWidget);
+    expect(tester.getTopLeft(secondTitle).dy - top, inInclusiveRange(0, 10));
+    await tester.tap(find.text('已搜索 1 次'));
+    await tester.pumpAndSettle();
+    scroll.position.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('list_dir'));
+    await tester.pumpAndSettle();
+    scroll.position.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.text('目录内容').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('收起').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.byType(FlintMarkdown), findsOneWidget);
+    expect(
+      tester.widget<FlintMarkdown>(find.byType(FlintMarkdown)).text,
+      first,
+    );
+    expect(find.text('目录内容').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets(
+    'planner survives creation, restart, effort, refresh and resync',
+    (tester) async {
+      final commands = <DesktopCommand>[];
+      final settings = _sampleSettings();
+      var created = false;
+      var planner = false;
+      var loseReply = false;
+      var model = settings.routing.executor;
+      ChatSession session() => ChatSession(
+        sessionId: 'chat-1',
+        label: '编排会话',
+        after: WireU64('0'),
+        planner: planner ? true : null,
+        model: model,
+      );
+      Future<DesktopReply> command(DesktopCommand cmd) async {
+        commands.add(cmd);
+        switch (cmd) {
+          case DesktopCommandSessions():
+            return DesktopReplySessions(
+              settings: settings,
+              sessions: [if (created) session()],
+            );
+          case DesktopCommandCreate():
+            created = true;
+            return DesktopReplyCreated(session: session());
+          case DesktopCommandSelectPlanner():
+            planner = cmd.enabled;
+            if (loseReply) throw const PipeDisconnected();
+          case DesktopCommandSelectModel():
+            model = cmd.model;
+          default:
+            break;
+        }
+        return const DesktopReplyAccepted();
+      }
+
+      FlintComposer composer() =>
+          tester.widget<FlintComposer>(find.byType(FlintComposer));
+      Future<void> refresh() async {
+        final sidebar = tester.widget<FlintSidebar>(find.byType(FlintSidebar));
+        sidebar.onPinSession!(sidebar.sessions.single, true);
+        await tester.pumpAndSettle();
+      }
+
+      await _pumpShell(tester, command);
+      composer().onToggleOrchestration(true);
+      await tester.pumpAndSettle();
+      expect(commands.whereType<DesktopCommandSelectPlanner>(), isEmpty);
+      await tester.enterText(find.byType(TextField).last, '检查进度');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pumpAndSettle();
+      final select = commands.whereType<DesktopCommandSelectPlanner>().single;
+      final send = commands.whereType<DesktopCommandSend>().single;
+      expect((select.sessionId, select.enabled), ('chat-1', true));
+      expect(commands.indexOf(select), lessThan(commands.indexOf(send)));
+      expect(send.role, ModelRole.planner);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _pumpShell(tester, command);
+      expect(composer().orchestrating, isFalse);
+      await tester.tap(find.text('编排会话'));
+      await tester.pumpAndSettle();
+      expect(composer().orchestrating, isTrue);
+      await tester.tap(find.text('中'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('极高'));
+      await tester.pumpAndSettle();
+      expect(model?.reasoningEffort, ReasoningEffort.xHigh);
+      expect(composer().orchestrating, isTrue);
+      await refresh();
+      expect(composer().orchestrating, isTrue);
+      composer().onToggleOrchestration(false);
+      await tester.pumpAndSettle();
+      expect(planner, isFalse);
+      planner = true;
+      await refresh();
+      expect(composer().orchestrating, isTrue);
+      planner = false;
+      await refresh();
+      expect(composer().orchestrating, isFalse);
+      loseReply = true;
+      composer().onToggleOrchestration(true);
+      await tester.pumpAndSettle();
+      expect(composer().orchestrating, isTrue);
+      expect(composer().onResync, isNull);
+      expect(commands.whereType<DesktopCommandSend>(), hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'a paged planner stays selected on rejection and clears on CLI selection',
+    (tester) async {
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSessions) {
+          final first = cmd.before == null;
+          return DesktopReplySessions(
+            settings: _sampleSettings(),
+            workspaces: _cliSessions().workspaces,
+            nextBefore: first ? 2 : null,
+            sessions: [
+              if (first)
+                _cliSessions().sessions.last
+              else
+                ChatSession(
+                  sessionId: 'chat-1',
+                  label: '较早的编排',
+                  after: WireU64('0'),
+                  workspaceId: 1,
+                  planner: true,
+                ),
+            ],
+          );
+        }
+        if (cmd is DesktopCommandSelectPlanner && !cmd.enabled) {
+          throw const BackendErrorRejected(reason: '切换失败');
+        }
+        return const DesktopReplyAccepted();
+      });
+      tester.widget<FlintSidebar>(find.byType(FlintSidebar)).onLoadMore();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('较早的编排'));
+      await tester.pumpAndSettle();
+      FlintComposer composer() =>
+          tester.widget<FlintComposer>(find.byType(FlintComposer));
+      expect(composer().orchestrating, isTrue);
+      // A catalog refresh replaces the sidebar with page one. The selected
+      // session still owns the composer, including subsequent engine changes.
+      final sidebar = tester.widget<FlintSidebar>(find.byType(FlintSidebar));
+      sidebar.onPinSession!(sidebar.sessions.first, true);
+      await tester.pumpAndSettle();
+      expect(composer().orchestrating, isTrue);
+      expect(composer().selectedWorkspace?.workspaceId, 1);
+      composer().onToggleOrchestration(false);
+      await tester.pumpAndSettle();
+      expect(find.text('切换失败'), findsOneWidget);
+      expect(composer().orchestrating, isTrue);
+      composer().onSelectCli();
+      await tester.pumpAndSettle();
+      expect(composer().useCli, isTrue);
+      expect(composer().orchestrating, isFalse);
+      composer().onToggleOrchestration(true);
+      await tester.pumpAndSettle();
+      expect(composer().useCli, isFalse);
+      expect(composer().orchestrating, isTrue);
+    },
+  );
+
+  testWidgets(
+    'CLI selection waits for acceptance, isolates drafts and rolls back on refusal',
+    (tester) async {
+      final selection = Completer<DesktopReply>();
+      final commands = <DesktopCommand>[];
+      await _pumpShell(tester, (cmd) async {
+        commands.add(cmd);
+        return switch (cmd) {
+          DesktopCommandSessions() => _cliSessions(),
+          DesktopCommandSelectCli() => selection.future,
+          DesktopCommandSelectModel() => throw const BackendErrorRejected(
+            reason: '模型已停用',
+          ),
+          _ => const DesktopReplyAccepted(),
+        };
+      });
+      await tester.tap(find.text('项目问答'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, '本轮输入');
+      await tester.tap(find.text('DeepSeek V4'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('只读 CLI · 每轮审批'));
+      await tester.pumpAndSettle();
+      expect(find.text('正在确认引擎…'), findsOneWidget);
+      final blocked = tester.widget<FlintButton>(
+        find.byKey(const ValueKey('composer-send')),
+      );
+      expect(blocked.onPressed, isNull);
+      await tester.tap(find.text('普通问答'));
+      await tester.pumpAndSettle();
+      expect(find.text('本轮输入'), findsNothing);
+      final other = tester.widget<FlintComposer>(find.byType(FlintComposer));
+      expect(other.canUseCli, isFalse);
+      expect(other.selectedWorkspace, isNull);
+      await tester.enterText(find.byType(TextField).last, '另一个草稿');
+      selection.complete(const DesktopReplyAccepted());
+      await tester.pumpAndSettle();
+      expect(find.text('另一个草稿'), findsOneWidget);
+      expect(commands.whereType<DesktopCommandSend>(), isEmpty);
+      expect(commands.whereType<DesktopCommandSendCli>(), isEmpty);
+      await tester.tap(find.text('项目问答'));
+      await tester.pumpAndSettle();
+      expect(find.text('本轮输入'), findsOneWidget);
+      await tester.tap(find.text('只读 CLI'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('DeepSeek · DeepSeek V4'));
+      await tester.pumpAndSettle();
+      expect(find.text('模型已停用'), findsOneWidget);
+      expect(find.text('只读 CLI'), findsOneWidget);
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pumpAndSettle();
+      final sent = commands.whereType<DesktopCommandSendCli>().single;
+      expect((sent.sessionId, sent.prompt), ('a', '本轮输入'));
+      expect(commands.whereType<DesktopCommandSend>(), isEmpty);
+    },
+  );
+
+  testWidgets('lost engine acknowledgement resyncs before a manual send', (
+    tester,
+  ) async {
+    var sessions = 0;
+    final commands = <DesktopCommand>[];
+    await _pumpShell(tester, (cmd) async {
+      commands.add(cmd);
+      if (cmd is DesktopCommandSessions) {
+        sessions++;
+        if (sessions == 2) throw const PipeDisconnected();
+        return _cliSessions(cli: sessions > 1);
+      }
+      if (cmd is DesktopCommandSelectCli) throw const PipeDisconnected();
+      return const DesktopReplyAccepted();
+    });
+    await tester.tap(find.text('项目问答'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, '再确认');
+    await tester.tap(find.text('DeepSeek V4'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('只读 CLI · 每轮审批'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<FlintButton>(find.byKey(const ValueKey('composer-send')))
+          .onPressed,
+      isNull,
+    );
+    await tester.tap(find.text('重新同步引擎'));
+    await tester.pumpAndSettle();
+    expect(find.text('再确认'), findsOneWidget);
+    expect(find.text('只读 CLI'), findsOneWidget);
+    expect(commands.whereType<DesktopCommandSelectCli>(), hasLength(1));
+    expect(commands.whereType<DesktopCommandSendCli>(), isEmpty);
+    await tester.tap(find.byTooltip('发送 (Enter)'));
+    await tester.pumpAndSettle();
+    expect(commands.whereType<DesktopCommandSendCli>().single.prompt, '再确认');
+  });
+
+  testWidgets(
+    'two CLI approvals disclose the worktree and preserve ordered Codex arguments',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 940));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final replies = <BackendControlReply>[];
+      final controller = _makeController(
+        command: (cmd) async {
+          if (cmd is DesktopCommandControl) {
+            replies.add(cmd.command as BackendControlReply);
+          }
+          return const DesktopReplyAccepted();
+        },
+      );
+      addTearDown(controller.dispose);
+      controller.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '只读问题',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      controller.setCaughtUp(true);
+      var seq = 0;
+      void publish(Payload payload) =>
+          controller.accept(_evt('s-1', ++seq, payload));
+      publish(const PayloadTaskStateChanged(state: TaskState.awaitingApproval));
+      publish(
+        const PayloadApprovalRequested(
+          requestId: 'prepare',
+          callId: 'one',
+          operation: 'cli_prepare',
+          target: r'D:\tree',
+          arguments: [r'D:\repo', 'branch', 'base'],
+          impact: '创建分支',
+          risk: '保留目录',
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: Row(
+              children: [
+                Expanded(child: FlintTranscript(session: controller)),
+                SizedBox(
+                  width: 300,
+                  child: FlintInspector(
+                    session: controller,
+                    tab: 2,
+                    visible: true,
+                    onTabChanged: (_) {},
+                    onClose: () {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('准备工作树 · 第一步'), findsNWidgets(2));
+      expect(find.text('base'), findsNWidgets(2));
+      await tester.tap(find.text('仅允许一次').first);
+      await tester.pumpAndSettle();
+      expect(replies.single.requestId, 'prepare');
+      expect(replies.single.approved, isTrue);
+      expect(controller.pendingCount, 0);
+      publish(
+        const PayloadApprovalResolved(requestId: 'prepare', approved: true),
+      );
+      publish(
+        const PayloadWorktreeUpdated(
+          path: r'D:\tree',
+          branch: 'topic',
+          dirty: true,
+        ),
+      );
+      final args = [
+        'exec',
+        '--json',
+        'a b',
+        '',
+        '"quoted"',
+        ...List.generate(15, (i) => 'option-$i'),
+      ];
+      publish(
+        PayloadApprovalRequested(
+          requestId: 'launch',
+          callId: 'two',
+          operation: 'cli_codex',
+          target: r'D:\tools\codex.exe',
+          arguments: args,
+          impact: '模型 local · 127.0.0.1:8080',
+          risk: '费用未知',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('topic'), findsOneWidget);
+      expect(find.text('启动 Codex 本机问答 · 第二步'), findsNWidgets(2));
+      expect(find.text(args.map(jsonEncode).join('\n')), findsNWidgets(2));
+      expect(find.text('模型 local · 127.0.0.1:8080'), findsNWidgets(2));
+      expect(find.text('撤销本轮'), findsNothing);
+      expect(controller.pendingCount, 1);
+      String? copied;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await tester.tap(find.byTooltip('按顺序复制全部参数（JSON）').last);
+      await tester.pumpAndSettle();
+      expect(jsonDecode(copied!), args);
+      await tester.tap(find.text('拒绝').last);
+      await tester.pumpAndSettle();
+      expect(replies, hasLength(2));
+      expect(
+        (replies.last.requestId, replies.last.approved),
+        ('launch', false),
+      );
+      publish(
+        const PayloadApprovalResolved(requestId: 'launch', approved: false),
+      );
+      publish(const PayloadTaskStateChanged(state: TaskState.cancelled));
+      await tester.pumpAndSettle();
+      expect(controller.approval, isNull);
+      expect(find.textContaining('topic'), findsOneWidget);
+      expect(find.text('当前无待办审批'), findsOneWidget);
+    },
+  );
+
+  testWidgets('Instant theme toggle syncs DWM setTheme channel', (
+    tester,
+  ) async {
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('flint/window'), (
+          call,
+        ) async {
+          calls.add(call);
+          return null;
+        });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel('flint/window'), null);
+    });
+
+    await tester.pumpWidget(const Flint(desktop: true));
+    await tester.pump();
+    expect(calls.where((c) => c.method == 'setTheme'), isNotEmpty);
+    final initialDark =
+        (calls.last.arguments as Map<Object?, Object?>)['dark'] as bool;
+    // Desktop defaults to Light theme.
+    expect(initialDark, isFalse);
+
+    await tester.tap(find.byTooltip('切换到暗色主题'));
+    await tester.pump();
+    final toggledDark =
+        (calls.last.arguments as Map<Object?, Object?>)['dark'] as bool;
+    expect(toggledDark, isTrue);
+  });
+
+  testWidgets(
+    'FlintPopoverMenu content-fits Effort vs Model width, has zero 默认, and leaves zero sticky focus',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      var selectedModel = const ModelRef(
+        providerId: 'ds',
+        modelId: 'deepseek-chat',
+        reasoningEffort: ReasoningEffort.medium,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.dark),
+          home: Scaffold(
+            body: Center(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 12,
+                children: [
+                  FlintPopoverMenu(
+                    label: 'DeepSeek V4',
+                    options: const [
+                      'DeepSeek · DeepSeek V4',
+                      'OpenAI · GPT-5.4 Architect',
+                    ],
+                    index: 0,
+                    onSelected: (_) {},
+                  ),
+                  EffortPicker(
+                    model: selectedModel,
+                    onChanged: (next) => selectedModel = next,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('中'));
+      await tester.pumpAndSettle();
+      expect(find.text('默认'), findsNothing);
+      expect(find.text('极高'), findsOneWidget);
+      final effortMenuBox = tester.getSize(
+        find
+            .ancestor(
+              of: find.text('极高'),
+              matching: find.byType(RepaintBoundary),
+            )
+            .first,
+      );
+
+      await tester.tap(find.text('极高'));
+      await tester.pumpAndSettle();
+      expect(selectedModel.reasoningEffort, ReasoningEffort.xHigh);
+      // Mouse selection must not leave sticky focus on the trigger button.
+      final effortBtn = tester.widget<TextButton>(
+        find.ancestor(of: find.text('中'), matching: find.byType(TextButton)),
+      );
+      expect(effortBtn.focusNode?.hasFocus, isFalse);
+
+      await tester.tap(find.text('DeepSeek V4'));
+      await tester.pumpAndSettle();
+      final modelMenuBox = tester.getSize(
+        find
+            .ancestor(
+              of: find.text('OpenAI · GPT-5.4 Architect'),
+              matching: find.byType(RepaintBoundary),
+            )
+            .first,
+      );
+      expect(modelMenuBox.width, greaterThan(effortMenuBox.width));
+    },
+  );
+
+  testWidgets('Workflow joins replacement results to the cumulative diff', (
+    tester,
+  ) async {
+    const path = 'src/a (draft).dart';
+    const diff = '--- a/$path\n+++ b/$path\n@@ -1,1 +1,2 @@\n-old\n+one\n+two';
+    await _pumpWorkflow(
+      tester,
+      [
+        const PayloadToolStarted(callId: 'first', tool: 'replace_in_file'),
+        PayloadToolCompleted(
+          callId: 'first',
+          success: true,
+          output: InlineText('Replaced 2 occurrence(s) in $path (+4 -3)'),
+        ),
+        const PayloadToolStarted(
+          callId: 'again',
+          tool: 'replace_in_file',
+          detail: 'src/…',
+        ),
+        PayloadToolCompleted(
+          callId: 'again',
+          success: true,
+          output: InlineText(
+            'Replaced 1 occurrence(s) in SRC/a (draft).dart (+1 -1)',
+          ),
+        ),
+        const PayloadToolStarted(callId: 'other', tool: 'replace_in_file'),
+        PayloadToolCompleted(
+          callId: 'other',
+          success: true,
+          output: InlineText('Replaced 3 occurrence(s) in lib/b.dart (+6 -5)'),
+        ),
+      ],
+      artifacts: [
+        HistoryArtifact(
+          callId: 'snapshot',
+          kind: ArtifactKind.diff,
+          body: HistoryBodyInline(text: InlineText(diff)),
+        ),
+      ],
+    );
+    expect(find.text('已更改 2 个文件'), findsOneWidget);
+    expect(find.text(path), findsOneWidget);
+    expect(find.text('lib/b.dart'), findsOneWidget);
+    await tester.tap(find.text('已修改 2 个文件'));
+    await tester.pumpAndSettle();
+    expect(find.text('a (draft).dart'), findsNWidgets(2));
+    expect(find.text('+2'), findsNWidgets(3));
+    expect(find.text('-1'), findsNWidgets(3));
+    expect(find.text('+6'), findsNWidgets(2));
+    expect(find.text('-5'), findsNWidgets(2));
+    await tester.tap(find.text('a (draft).dart').first);
+    await tester.pumpAndSettle();
+    expect(tester.widget<FlintDiffView>(find.byType(FlintDiffView)).text, diff);
+  });
+
+  testWidgets('Workflow DOM page content alone cannot create a file change', (
+    tester,
+  ) async {
+    await _pumpWorkflow(tester, [
+      const PayloadToolStarted(callId: 'page', tool: 'browser_inspect'),
+      PayloadToolCompleted(
+        callId: 'page',
+        success: true,
+        output: InlineText(
+          jsonEncode({
+            'text': '{"screenshot":{"path":"page.png"}}',
+            'elements': {'links': 1, 'buttons': 0, 'inputs': 0},
+          }),
+        ),
+      ),
+    ]);
+    expect(find.textContaining('已更改'), findsNothing);
+    await tester.tap(find.text('已读取 1 项'));
+    await tester.pumpAndSettle();
+    expect(find.text('已读取'), findsOneWidget);
+    expect(find.text('已编辑'), findsNothing);
+  });
+
+  testWidgets('Workflow counts only saved browser screenshots as edits', (
+    tester,
+  ) async {
+    const path = 'images/view.png';
+    await _pumpWorkflow(
+      tester,
+      [
+        const PayloadToolStarted(
+          callId: 'capture',
+          tool: 'browser_inspect',
+          detail: r'.\images\view.png',
+        ),
+        const PayloadToolCompleted(callId: 'capture', success: true),
+        const PayloadToolStarted(callId: 'replay', tool: 'browser_inspect'),
+        PayloadToolCompleted(
+          callId: 'replay',
+          success: true,
+          output: InlineText(
+            '{"screenshot":{"path":"images/view.PNG","dimensions":[800,600]}}',
+          ),
+        ),
+        const PayloadToolStarted(callId: 'dom', tool: 'browser_inspect'),
+        PayloadToolCompleted(
+          callId: 'dom',
+          success: true,
+          output: InlineText(
+            '{"text":"screenshot view.png","elements":{"links":1}}',
+          ),
+        ),
+        const PayloadToolStarted(callId: 'invalid', tool: 'browser_inspect'),
+        PayloadToolCompleted(
+          callId: 'invalid',
+          success: true,
+          output: InlineText('{"screenshot":{"path":"notes.txt"}}'),
+        ),
+        const PayloadToolStarted(
+          callId: 'failed',
+          tool: 'browser_inspect',
+          detail: 'images/missing.png',
+        ),
+        const PayloadToolCompleted(callId: 'failed', success: false),
+      ],
+      artifacts: [
+        HistoryArtifact(
+          callId: 'image-snapshot',
+          kind: ArtifactKind.diff,
+          body: HistoryBodyInline(
+            text: InlineText('--- a/$path\n+++ b/$path\n'),
+          ),
+        ),
+      ],
+    );
+    expect(find.text('已更改 1 个文件'), findsOneWidget);
+    expect(find.text(path), findsOneWidget);
+    await tester.tap(find.text('已读取 2 项 · 已修改 1 个文件 · 已执行 1 项工具'));
+    await tester.pumpAndSettle();
+    expect(find.text('view.png'), findsNWidgets(2));
+    expect(find.text('已读取'), findsNWidgets(2));
+    expect(find.text('失败'), findsOneWidget);
+  });
+
+  testWidgets(
+    'Snapshot changes match Windows edit paths once and share lazy paged diffs',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const first =
+          '--- a/src/game.ts\n+++ b/src/game.ts\n@@ -1,1 +1,2 @@\n-old\n+first\n';
+      final last = '+${'x' * 4100}\n';
+      final offsets = <int>[];
+      var reviews = 0;
+      final controller = _makeController(
+        command: (cmd) async {
+          if (cmd is DesktopCommandReadArtifact) {
+            expect(cmd.callId, 'diff-snapshot-current');
+            offsets.add(cmd.offset);
+            return cmd.offset == 0
+                ? DesktopReplyArtifactPage(
+                    text: first,
+                    nextOffset: first.length,
+                  )
+                : DesktopReplyArtifactPage(text: last);
+          }
+          return const DesktopReplyAccepted();
+        },
+      );
+      addTearDown(controller.dispose);
+      final page = HistoryPage(
+        sessionId: 's-1',
+        turns: [
+          HistoryTurn(
+            number: 1,
+            userText: '更新',
+            assistantText: '完成',
+            askState: AskState.answered,
+            taskId: 'task-1',
+            turnId: 'turn-1',
+            artifacts: [
+              HistoryArtifact(
+                callId: 'diff-snapshot-current',
+                kind: ArtifactKind.diff,
+                body: HistoryBodyExternal(
+                  blob: BlobRef(
+                    hash: 'abc',
+                    bytes: WireU64('${first.length + last.length}'),
+                    mediaType: 'text/plain',
+                    preview: InlineText(first),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+      controller.synchronize(page);
+      Widget transcript() => MaterialApp(
+        theme: buildFlintTheme(Brightness.light),
+        home: Scaffold(
+          body: FlintTranscript(
+            session: controller,
+            onOpenChanges: () => reviews++,
+          ),
+        ),
+      );
+      await tester.pumpWidget(transcript());
+      await tester.pumpAndSettle();
+      expect(find.text('src/game.ts'), findsOneWidget);
+      expect(find.textContaining('项文件变更'), findsNothing);
+      controller.accept(
+        _evt(
+          's-1',
+          1,
+          const PayloadToolStarted(callId: 'edit', tool: 'create_file'),
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          2,
+          PayloadToolCompleted(
+            callId: 'edit',
+            success: true,
+            output: InlineText(r'Wrote 4200 bytes to \\?\D:\demo\src\game.ts'),
+          ),
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          3,
+          const PayloadToolStarted(
+            callId: 'edit2',
+            tool: 'apply_patch',
+            detail: r'.\src\game.ts',
+          ),
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          4,
+          const PayloadToolCompleted(callId: 'edit2', success: true),
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          5,
+          const PayloadTaskStateChanged(state: TaskState.completed),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('已更改 1 个文件'), findsOneWidget);
+      expect(find.text('TS'), findsOneWidget);
+      expect(find.text('+2'), findsOneWidget);
+      expect(find.text('-1'), findsOneWidget);
+      expect(offsets, isEmpty);
+      await tester.tap(find.text('src/game.ts'));
+      await tester.pumpAndSettle();
+      expect(offsets, [0]);
+      expect(find.byType(FlintDiffView), findsOneWidget);
+      await tester.tap(find.text('继续读取'));
+      await tester.pumpAndSettle();
+      expect(offsets, [0, first.length]);
+      expect(
+        tester.widget<FlintDiffView>(find.byType(FlintDiffView)).text,
+        first + last,
+      );
+      await tester.tap(find.text('src/game.ts'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('审查'));
+      await tester.pumpAndSettle();
+      expect(reviews, 1);
+      await tester.tap(find.textContaining('2 项工具活动'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('已修改 1 个文件'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('game.ts').first);
+      await tester.pumpAndSettle();
+      expect(find.byType(FlintDiffView), findsOneWidget);
+      expect(find.textContaining(r'\\?\'), findsNothing);
+      expect(offsets, [0, first.length]);
+    },
+  );
+
+  testWidgets(
+    'FlintTranscript renders chronological interleaved timeline, 3-level nested tools, diff badges, external paging, and clean error localization',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      var artifactReads = 0;
+      final controller = _makeController(
+        command: (cmd) async {
+          if (cmd is DesktopCommandReadArtifact) {
+            artifactReads++;
+            return const DesktopReplyArtifactPage(
+              text: 'FULL-EXTERNAL-LOG-LINE-1\nFULL-EXTERNAL-LOG-LINE-2',
+              nextOffset: null,
+            );
+          }
+          return const DesktopReplyAccepted();
+        },
+      );
+      addTearDown(controller.dispose);
+
+      controller.synchronize(
+        HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '帮我修改入口并跑测试',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [
+                HistoryArtifact(
+                  callId: 'c-2',
+                  kind: ArtifactKind.tool,
+                  body: HistoryBodyExternal(
+                    blob: BlobRef(
+                      hash: 'abc123',
+                      bytes: WireU64('4800'),
+                      mediaType: 'text/plain',
+                      preview: InlineText('preview-line'),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+
+      controller.accept(
+        _evt(
+          's-1',
+          1,
+          const PayloadTaskStateChanged(state: TaskState.running),
+          tsMs: 1000,
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          2,
+          const PayloadThinkingDelta(text: '先检查入口文件结构'),
+          tsMs: 1200,
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          3,
+          const PayloadTextDelta(text: '我将先应用补丁再运行验证。'),
+          tsMs: 1400,
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          4,
+          const PayloadToolStarted(callId: 'c-1', tool: 'apply_patch'),
+          tsMs: 1500,
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          5,
+          PayloadToolCompleted(
+            callId: 'c-1',
+            success: true,
+            output: InlineText(
+              '@@ -1,2 +1,3 @@\n-old line\n+new line 1\n+new line 2',
+            ),
+          ),
+          tsMs: 1900,
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          6,
+          const PayloadToolStarted(callId: 'c-2', tool: 'run_shell'),
+          tsMs: 2000,
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          7,
+          PayloadBlobRef(
+            callId: 'c-2',
+            blob: BlobRef(
+              hash: 'abc123',
+              bytes: WireU64('4800'),
+              mediaType: 'text/plain',
+              preview: InlineText('preview-line'),
+            ),
+          ),
+          tsMs: 2200,
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          8,
+          const PayloadToolCompleted(callId: 'c-2', success: true),
+          tsMs: 2500,
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          9,
+          const PayloadError(
+            code: 'incomplete',
+            message: 'Ask did not produce a complete answer',
+            retryable: true,
+          ),
+          tsMs: 3000,
+        ),
+      );
+      expect(
+        controller.needsSnapshot(
+          EventPage(
+            head: WireU64('10'),
+            events: [
+              _evt(
+                's-1',
+                10,
+                const PayloadTaskStateChanged(state: TaskState.failed),
+              ),
+            ],
+          ),
+        ),
+        isTrue,
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          10,
+          const PayloadTaskStateChanged(state: TaskState.failed),
+          tsMs: 3000,
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.dark),
+          home: Scaffold(body: FlintTranscript(session: controller)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Master workflow capsule rolls up duration + thinking + tools cleanly,
+      // no debug metadata spam, no orphaned "工具输出", localized error.
+      expect(find.textContaining('用时 2秒'), findsOneWidget);
+      expect(find.textContaining('Completed'), findsNothing);
+      expect(find.text('工具输出'), findsNothing);
+      expect(find.text('模型未返回完整回答，可重试或更换模型。'), findsOneWidget);
+
+      // Expand Master Workflow capsule downward first (thinking segment is first).
+      await tester.tap(find.textContaining('用时 2秒'));
+      await tester.pumpAndSettle();
+
+      // Thinking unfolds downward.
+      await tester.tap(find.textContaining('思考过程'));
+      await tester.pumpAndSettle();
+      expect(find.text('先检查入口文件结构'), findsOneWidget);
+
+      // Expand second Master Workflow capsule (the tool batch after text) downward.
+      await tester.tap(find.textContaining('2 项工具活动'));
+      await tester.pumpAndSettle();
+
+      // Level-1 batch summary unfolds Level-2 activity rows with semantic +2 -1 badges.
+      await tester.tap(find.textContaining('已修改 1 个文件 · 已运行 1 条命令'));
+      await tester.pumpAndSettle();
+      expect(find.text('apply_patch'), findsOneWidget);
+      expect(find.text('已更改 1 个文件'), findsOneWidget);
+      expect(find.text('+2'), findsNWidgets(2));
+      expect(find.text('-1'), findsNWidgets(2));
+
+      // Level-2 row unfolds Level-3 inline diff.
+      await tester.tap(find.text('apply_patch'));
+      await tester.pumpAndSettle();
+      expect(find.byType(FlintDiffView), findsOneWidget);
+
+      // Level-2 external artifact row loads external blob on demand.
+      await tester.tap(find.text('run_shell'));
+      await tester.pumpAndSettle();
+      expect(artifactReads, 1);
+      expect(find.textContaining('FULL-EXTERNAL-LOG-LINE-1'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'FlintShell toggles single Inspector button, persists drag resize widths, switches Orchestrator mode, and opens Settings & Usage cleanly',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final commands = <DesktopCommand>[];
+      final settings = _sampleSettings(withPlanner: true);
+      final sessionMeta = ChatSession(
+        sessionId: 's-main',
+        label: '重构工作台',
+        after: WireU64('0'),
+        workspaceId: 1,
+        model: settings.routing.executor,
+      );
+
+      Future<DesktopReply> handleCommand(DesktopCommand cmd) async {
+        commands.add(cmd);
+        return switch (cmd) {
+          DesktopCommandSessions() => DesktopReplySessions(
+            sessions: [sessionMeta],
+            workspaces: const [
+              Workspace(
+                workspaceId: 1,
+                name: 'Flint',
+                rootPath: r'C:\work\flint',
+              ),
+            ],
+            settings: settings,
+          ),
+          DesktopCommandWorkspaceStatus() => const DesktopReplyWorkspaceStatus(
+            branch: 'main',
+            direct: true,
+          ),
+          DesktopCommandChanges() => const DesktopReplyChanges(files: []),
+          _ => const DesktopReplyAccepted(),
+        };
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.dark),
+          home: FlintShell(
+            dark: true,
+            onToggleTheme: () {},
+            command: handleCommand,
+            feedFactory: (meta) => SessionFeed(
+              HistoryPipe.desktop,
+              SessionCursor(sessionId: meta.sessionId, after: meta.after),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Single inspector toggle opens AND closes cleanly.
+      final toggle = find.byKey(const ValueKey('inspector-toggle'));
+      expect(toggle, findsOneWidget);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(find.text('检查器'), findsOneWidget);
+
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(find.text('检查器'), findsNothing);
+
+      // Select existing session so composer + usage button are active.
+      await tester.tap(find.text('重构工作台'));
+      await tester.pumpAndSettle();
+
+      // Verify the Send button is pinned to the right edge of the composer card.
+      final composerBox = tester.getRect(
+        find.byKey(const ValueKey('composer-card')),
+      );
+      final sendBox = tester.getRect(
+        find.byKey(const ValueKey('composer-send')),
+      );
+      final modelBox = tester.getRect(find.text('DeepSeek V4'));
+      expect(sendBox.left, greaterThan(modelBox.right + 120));
+      expect(composerBox.right - sendBox.right, lessThan(24));
+
+      // Standalone Orchestrator entry in model menu toggles orchestration and sends with ModelRole.planner.
+      await tester.tap(find.text('DeepSeek V4'));
+      await tester.pumpAndSettle();
+      expect(find.text('编排 · GPT-5.4 Architect'), findsOneWidget);
+      await tester.tap(find.text('编排 · GPT-5.4 Architect'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField).last, '执行架构检查');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pumpAndSettle();
+
+      final sendCmd = commands.whereType<DesktopCommandSend>().single;
+      expect(sendCmd.role, ModelRole.planner);
+      expect(sendCmd.prompt, '执行架构检查');
+
+      // Usage popover opens and closes with zero sticky focus highlight.
+      await tester.tap(find.byTooltip('本轮用量与费用'));
+      await tester.pumpAndSettle();
+      expect(find.text('上下文水位'), findsOneWidget);
+      await tester.tap(find.byTooltip('本轮用量与费用'));
+      await tester.pumpAndSettle();
+      expect(find.text('上下文水位'), findsNothing);
+      final usageBtn = tester.widget<TextButton>(
+        find.descendant(
+          of: find.byTooltip('本轮用量与费用'),
+          matching: find.byType(TextButton),
+        ),
+      );
+      expect(usageBtn.focusNode?.hasFocus, isFalse);
+
+      // Drag left resize handle persists DesktopCommandSetWidths.
+      final resizeRegion = find
+          .byWidgetPredicate(
+            (w) =>
+                w is MouseRegion && w.cursor == SystemMouseCursors.resizeColumn,
+          )
+          .first;
+      await tester.drag(resizeRegion, const Offset(32, 0));
+      await tester.pumpAndSettle();
+      final widthCmd = commands.whereType<DesktopCommandSetWidths>().last;
+      expect(widthCmd.leftWidth, greaterThan(248));
+
+      // Settings overlay opens, switches section cleanly, and keeps compact 34px vertical tabs.
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      expect(find.byType(FlintSettings), findsOneWidget);
+      expect(find.text('厂商与密钥'), findsWidgets);
+      final tabsBox = tester.getRect(find.byType(FlintPillTabs).first);
+      expect(tabsBox.height, lessThan(220));
+
+      // Editing an existing provider expands downward directly below its card.
+      final providerText = find.text('DeepSeek');
+      final providerRect = tester.getRect(providerText);
+      await tester.tap(find.text('编辑').first);
+      await tester.pumpAndSettle();
+      final formRect = tester.getRect(find.text('编辑厂商'));
+      expect(formRect.top, greaterThan(providerRect.bottom));
+
+      await tester.tap(find.text('模型与费率'));
+      await tester.pumpAndSettle();
+      expect(find.text('一键获取远端模型'), findsOneWidget);
+
+      await tester.tap(find.text('添加模型'));
+      await tester.pumpAndSettle();
+      expect(find.text('自定义单价与倍率'), findsOneWidget);
+      // Custom pricing is OFF by default.
+      expect(find.text('启用输入阶梯定价'), findsNothing);
+
+      // Close settings back to workbench.
+      await tester.tap(find.text('返回应用'));
+      await tester.pumpAndSettle();
+      expect(find.byType(FlintSettings), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'FlintApprovalCard discloses full fields, previews semantic diff deltas, dispatches approval, and stays well under 150 RenderObjects',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      DesktopCommandControl? sentControl;
+      final controller = _makeController(
+        command: (cmd) async {
+          if (cmd is DesktopCommandChanges) {
+            return DesktopReplyChanges(
+              files: [
+                FileChange(
+                  turnId: 'turn-1',
+                  number: 1,
+                  path: 'lib/app.dart',
+                  undone: false,
+                  diff: HistoryArtifact(
+                    callId: 'd-1',
+                    kind: ArtifactKind.diff,
+                    body: HistoryBodyInline(
+                      text: InlineText(
+                        '@@ -1,2 +1,4 @@\n-old\n+new1\n+new2\n+new3',
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          }
+          if (cmd is DesktopCommandControl) {
+            sentControl = cmd;
+            return const DesktopReplyAccepted();
+          }
+          return const DesktopReplyAccepted();
+        },
+      );
+      addTearDown(controller.dispose);
+
+      controller.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '清理旧文件',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      controller.setCaughtUp(true);
+      controller.accept(
+        _evt(
+          's-1',
+          1,
+          const PayloadTaskStateChanged(state: TaskState.awaitingApproval),
+        ),
+      );
+      controller.accept(
+        _evt(
+          's-1',
+          2,
+          const PayloadApprovalRequested(
+            requestId: 'req-1',
+            callId: 'call-del',
+            operation: 'delete_file',
+            target: r'C:\work\flint\legacy.txt',
+            arguments: ['--force'],
+            impact: '永久删除工作区文件',
+            risk: '高风险：不可逆删除',
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.dark),
+          home: Scaffold(body: FlintTranscript(session: controller)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('delete_file'), findsOneWidget);
+      expect(find.text(r'C:\work\flint\legacy.txt'), findsOneWidget);
+      expect(find.text('高风险：不可逆删除'), findsOneWidget);
+
+      // Expand inline diff preview with semantic +3 -1 badges.
+      await tester.tap(find.text('查看本轮变更'));
+      await tester.pumpAndSettle();
+      expect(find.text('lib/app.dart'), findsOneWidget);
+      expect(find.text('+3'), findsOneWidget);
+      expect(find.text('-1'), findsOneWidget);
+
+      // Count live RenderObjects inside FlintTranscript (< 150 budget).
+      final rootRo = tester.renderObject(find.byType(FlintTranscript));
+      final visited = <RenderObject>{};
+      void walk(RenderObject node) {
+        if (visited.add(node)) node.visitChildren(walk);
+      }
+
+      walk(rootRo);
+      expect(visited.length, lessThan(150));
+
+      // Approve once dispatches BackendControlReply(approved: true).
+      await tester.tap(find.text('仅允许一次'));
+      await tester.pumpAndSettle();
+      expect(sentControl, isNotNull);
+      final reply = sentControl!.command as BackendControlReply;
+      expect(reply.requestId, 'req-1');
+      expect(reply.approved, isTrue);
+    },
+  );
+
+  testWidgets(
+    'Spring animations interrupt cleanly mid-flight and neutral palette is pure achromatic with distinct borderless popover',
+    (tester) async {
+      // Pure achromatic neutrals (R == G == B) and distinct popover surface.
+      for (final palette in [FlintPalette.light, FlintPalette.dark]) {
+        for (final color in [
+          palette.bg,
+          palette.sidebar,
+          palette.surface,
+          palette.elevated,
+          palette.popover,
+          palette.hover,
+          palette.active,
+        ]) {
+          final argb = color.toARGB32();
+          final r = (argb >> 16) & 0xFF;
+          final g = (argb >> 8) & 0xFF;
+          final b = argb & 0xFF;
+          expect(r, g);
+          expect(g, b);
+        }
+        expect(palette.popover, isNot(palette.bg));
+        expect(palette.popover, isNot(palette.surface));
+      }
+
+      var expanded = false;
+      var tab = 0;
+      late StateSetter setHostState;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                setHostState = setState;
+                return Column(
+                  children: [
+                    FlintPillTabs(
+                      labels: const ['一', '二', '三', '四'],
+                      index: tab,
+                      onChanged: (i) => setState(() => tab = i),
+                    ),
+                    FlintAccordion(
+                      expanded: expanded,
+                      child: const SizedBox(height: 160, child: Text('详情内容')),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+
+      // Rapidly interrupt accordion & pill tabs mid-spring without throwing.
+      setHostState(() {
+        expanded = true;
+        tab = 3;
+      });
+      await tester.pump(const Duration(milliseconds: 50));
+      setHostState(() {
+        expanded = false;
+        tab = 1;
+      });
+      await tester.pump(const Duration(milliseconds: 50));
+      setHostState(() {
+        expanded = true;
+        tab = 2;
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('详情内容'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'FlintButton fires immediately on first realistic mouse click (down -> 40ms hold -> up)',
+    (tester) async {
+      var clicks = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: Center(
+              child: FlintButton(
+                label: '立即响应',
+                primary: true,
+                onPressed: () => clicks++,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final center = tester.getCenter(find.text('立即响应'));
+      final gesture = await tester.startGesture(center);
+      // Hold for 40ms while press spring animates 1.0 -> 0.96 so any widget
+      // tree swap would cancel the active TapGestureRecognizer.
+      await tester.pump(const Duration(milliseconds: 20));
+      await tester.pump(const Duration(milliseconds: 20));
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(clicks, 1);
+    },
+  );
+
+  testWidgets(
+    'Collapsing a workspace folder hides the sidebar active pill cleanly and send error banner collapses smoothly when dismissed',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final settings = _sampleSettings(withPlanner: false);
+      final sessionMeta = ChatSession(
+        sessionId: 's-ws1',
+        label: '项目内会话',
+        after: WireU64('0'),
+        workspaceId: 1,
+        model: settings.routing.executor,
+      );
+
+      Future<DesktopReply> handleCommand(DesktopCommand cmd) async {
+        if (cmd is DesktopCommandSessions) {
+          return DesktopReplySessions(
+            sessions: [sessionMeta],
+            workspaces: const [
+              Workspace(
+                workspaceId: 1,
+                name: 'AlphaRepo',
+                rootPath: r'D:\project\Alpha',
+              ),
+            ],
+            settings: settings,
+          );
+        }
+        if (cmd is DesktopCommandSend) {
+          throw const BackendErrorRejected(reason: '测试错误提示');
+        }
+        return const DesktopReplyAccepted();
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: FlintShell(
+            dark: false,
+            onToggleTheme: () {},
+            command: handleCommand,
+            feedFactory: (meta) => SessionFeed(
+              HistoryPipe.desktop,
+              SessionCursor(sessionId: meta.sessionId, after: meta.after),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Select the session inside AlphaRepo -> sidebar active pill is visible.
+      await tester.tap(find.text('项目内会话'));
+      await tester.pumpAndSettle();
+      FadeTransition activePill() => tester.widget<FadeTransition>(
+        find.byKey(const ValueKey('sidebar-active-pill')),
+      );
+      expect(activePill().opacity.value, closeTo(1.0, 0.01));
+
+      // Collapse AlphaRepo -> active pill must hide completely (0.0 opacity)!
+      await tester.tap(find.text('AlphaRepo').first);
+      await tester.pumpAndSettle();
+      expect(activePill().opacity.value, closeTo(0.0, 0.01));
+
+      // Re-expand AlphaRepo -> active pill returns cleanly.
+      await tester.tap(find.text('AlphaRepo').first);
+      await tester.pumpAndSettle();
+      expect(activePill().opacity.value, closeTo(1.0, 0.01));
+
+      // Trigger send error banner and dismiss it cleanly via animated Accordion.
+      await tester.enterText(find.byType(TextField).last, '触发错误');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pumpAndSettle();
+      expect(find.text('测试错误提示'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('关闭提示'));
+      await tester.pumpAndSettle();
+      expect(find.text('测试错误提示'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Non-Git workspace displays direct-edit badge and sidebar drag clamps to daemon bounds (200..360)',
+    (tester) async {
+      final widthCmds = <DesktopCommandSetWidths>[];
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSetWidths) widthCmds.add(cmd);
+        return switch (cmd) {
+          DesktopCommandSessions() => DesktopReplySessions(
+            settings: _sampleSettings(withPlanner: false),
+            workspaces: const [
+              Workspace(
+                workspaceId: 1,
+                name: 'PlainDir',
+                rootPath: r'D:\plain',
+              ),
+            ],
+            sessions: const [],
+          ),
+          DesktopCommandWorkspaceStatus() => const DesktopReplyWorkspaceStatus(
+            branch: null,
+            direct: true,
+          ),
+          _ => const DesktopReplyAccepted(),
+        };
+      });
+
+      expect(find.text('未隔离 · 直接修改'), findsOneWidget);
+
+      final resizeRegion = find
+          .byWidgetPredicate(
+            (w) =>
+                w is MouseRegion && w.cursor == SystemMouseCursors.resizeColumn,
+          )
+          .first;
+      await tester.drag(resizeRegion, const Offset(300, 0));
+      await tester.pumpAndSettle();
+      expect(widthCmds, isNotEmpty);
+      expect(widthCmds.last.leftWidth, inInclusiveRange(200, 360));
+    },
+  );
+
+  testWidgets(
+    'Tray settings toggle syncs native window channel, idle quit confirms immediately, busy quit warns first, and daemon mismatch shows actionable hint',
+    (tester) async {
+      const windowChannel = MethodChannel('flint/window');
+      final nativeCalls = <MethodCall>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        windowChannel,
+        (call) async {
+          nativeCalls.add(call);
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          windowChannel,
+          null,
+        ),
+      );
+
+      // 1. Daemon mismatch shows actionable guidance instead of generic offline text.
+      await _pumpShell(
+        tester,
+        (_) async => throw const DesktopDaemonMismatch(),
+      );
+      expect(find.textContaining('旧版 Flint 后台仍在运行'), findsOneWidget);
+
+      // 2. Normal workbench: toggle hide-to-tray OFF and back ON -> syncs setHideToTray.
+      nativeCalls.clear();
+      final shutdownCmds = <DesktopCommandShutdown>[];
+      var daemonBusyTasks = 0;
+      final pendingSend = Completer<DesktopReply>();
+      addTearDown(() {
+        if (!pendingSend.isCompleted) {
+          pendingSend.complete(const DesktopReplyAccepted());
+        }
+      });
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandShutdown) {
+          shutdownCmds.add(cmd);
+          if (!cmd.force && daemonBusyTasks > 0) {
+            return DesktopReplyShutdownBusy(activeTasks: daemonBusyTasks);
+          }
+          return const DesktopReplyAccepted();
+        }
+        return switch (cmd) {
+          DesktopCommandSessions() => DesktopReplySessions(
+            settings: _sampleSettings(withPlanner: false),
+            workspaces: const [
+              Workspace(workspaceId: 1, name: 'Flint', rootPath: r'D:\Flint'),
+            ],
+            sessions: [
+              ChatSession(
+                sessionId: 's-tray',
+                workspaceId: 1,
+                label: '后台任务会话',
+                after: WireU64('0'),
+              ),
+            ],
+          ),
+          DesktopCommandCreate() => pendingSend.future,
+          _ => const DesktopReplyAccepted(),
+        };
+      });
+
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('常规与快捷键'));
+      await tester.pumpAndSettle();
+      expect(find.text('关闭窗口时最小化到系统托盘'), findsOneWidget);
+
+      final trayRow = find.ancestor(
+        of: find.text('关闭窗口时最小化到系统托盘'),
+        matching: find.byType(Row),
+      );
+      final traySwitch = find.descendant(
+        of: trayRow.first,
+        matching: find.byType(FlintSwitch),
+      );
+      await tester.tap(traySwitch);
+      await tester.pumpAndSettle();
+      expect(
+        nativeCalls.any(
+          (c) => c.method == 'setHideToTray' && c.arguments == false,
+        ),
+        isTrue,
+      );
+
+      await tester.tap(traySwitch);
+      await tester.pumpAndSettle();
+      expect(
+        nativeCalls.any(
+          (c) => c.method == 'setHideToTray' && c.arguments == true,
+        ),
+        isTrue,
+      );
+
+      await tester.tap(find.text('返回应用'));
+      await tester.pumpAndSettle();
+
+      // 3. Idle quit sends DesktopCommandShutdown(force: false) -> confirms clean exit without force kill.
+      nativeCalls.clear();
+      shutdownCmds.clear();
+      const codec = StandardMethodCodec();
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        windowChannel.name,
+        codec.encodeMethodCall(const MethodCall('requestQuit')),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(shutdownCmds.map((c) => c.force), [false]);
+      expect(
+        nativeCalls.any(
+          (c) =>
+              c.method == 'confirmQuit' &&
+              (c.arguments as Map)['stopDaemon'] == false,
+        ),
+        isTrue,
+      );
+
+      // 4. Background daemon reports 2 busy tasks -> restores window and shows count.
+      nativeCalls.clear();
+      shutdownCmds.clear();
+      daemonBusyTasks = 2;
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        windowChannel.name,
+        codec.encodeMethodCall(const MethodCall('requestQuit')),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(shutdownCmds.map((c) => c.force), [false]);
+      expect(nativeCalls.any((c) => c.method == 'restoreWindow'), isTrue);
+      expect(nativeCalls.any((c) => c.method == 'confirmQuit'), isFalse);
+      expect(find.textContaining('后台仍有 2 个任务在运行或等待审批'), findsOneWidget);
+
+      await tester.tap(find.text('继续后台运行'));
+      await tester.pumpAndSettle();
+
+      // 5. Active send in flight -> requestQuit restores window & warns, confirming sends force=true.
+      daemonBusyTasks = 0;
+      await tester.enterText(find.byType(TextField).last, '执行长任务');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pump();
+      nativeCalls.clear();
+      shutdownCmds.clear();
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        windowChannel.name,
+        codec.encodeMethodCall(const MethodCall('requestQuit')),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(nativeCalls.any((c) => c.method == 'restoreWindow'), isTrue);
+      expect(nativeCalls.any((c) => c.method == 'confirmQuit'), isFalse);
+      expect(find.textContaining('当前仍有任务在运行或等待审批'), findsOneWidget);
+
+      // User confirms quit -> sends DesktopCommandShutdown(force: true) then confirmQuit(stopDaemon: true).
+      await tester.tap(find.text('仍要完全退出'));
+      await tester.pumpAndSettle();
+      expect(shutdownCmds.map((c) => c.force), [true]);
+      expect(
+        nativeCalls.any(
+          (c) =>
+              c.method == 'confirmQuit' &&
+              (c.arguments as Map)['stopDaemon'] == true,
+        ),
+        isTrue,
+      );
+    },
+  );
+
+  testWidgets(
+    'T2.5 Settings exposes all 4 BYOK protocols with dynamic endpoint guidance and pre-fills remote inputTokenLimit',
+    (tester) async {
+      final savedProviders = <DesktopCommandSaveProvider>[];
+      var settings = _sampleSettings(withPlanner: false);
+
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSaveProvider) {
+          savedProviders.add(cmd);
+          settings = DesktopSettings(
+            providers: [...settings.providers, cmd.provider],
+            models: settings.models,
+            routing: settings.routing,
+            leftWidth: settings.leftWidth,
+            rightWidth: settings.rightWidth,
+          );
+          return DesktopReplySettings(settings: settings);
+        }
+        if (cmd is DesktopCommandFetchModels) {
+          return const DesktopReplyModels(
+            models: [
+              RemoteModel(
+                modelId: 'gemini-3-flash',
+                displayName: 'Gemini 3 Flash',
+                inputTokenLimit: 1048576,
+              ),
+            ],
+          );
+        }
+        return switch (cmd) {
+          DesktopCommandSessions() => DesktopReplySessions(
+            settings: settings,
+            workspaces: const [],
+            sessions: const [],
+          ),
+          _ => const DesktopReplyAccepted(),
+        };
+      });
+
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('添加厂商'));
+      await tester.pumpAndSettle();
+
+      // Open 4-protocol dropdown and verify all 4 formats exist.
+      await tester.tap(find.text('OpenAI Chat Completions'));
+      await tester.pumpAndSettle();
+      expect(find.text('OpenAI Responses'), findsOneWidget);
+      expect(find.text('Anthropic Messages'), findsOneWidget);
+      expect(find.text('Google Gemini'), findsOneWidget);
+
+      // Select Google Gemini -> verify URL hint & auth guidance, then save.
+      await tester.tap(find.text('Google Gemini'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('谷歌专用密钥请求头'), findsOneWidget);
+
+      final fields = find.descendant(
+        of: find.byType(FlintSettings),
+        matching: find.byType(TextField),
+      );
+      // fields: 0=sidebar search, 1=provider name, 2=provider url, 3=api key
+      await tester.enterText(fields.at(1), 'Google AI');
+      await tester.enterText(
+        fields.at(2),
+        'https://generativelanguage.googleapis.com/v1beta',
+      );
+      await tester.pump();
+      await tester.tap(find.text('保存厂商'));
+      await tester.pumpAndSettle();
+
+      expect(savedProviders, hasLength(1));
+      expect(savedProviders.single.provider.format, ByokFormat.gemini);
+      expect(find.text('Gemini'), findsOneWidget);
+
+      // Verify remote model fetch pre-fills inputTokenLimit into model editor.
+      await tester.tap(find.text('模型与费率'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('获取模型'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('添加').first);
+      await tester.pumpAndSettle();
+      expect(find.text('1048576'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'T4 Sidebar supports session rename, pin, paged export, archive/restore, guarded delete, and top-bar double-click rename',
+    (tester) async {
+      String? copiedText;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copiedText = (call.arguments as Map)['text'] as String?;
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      final cmds = <DesktopCommand>[];
+      var activeSessions = [
+        ChatSession(
+          sessionId: 's-1',
+          workspaceId: 1,
+          label: '新对话',
+          after: WireU64('0'),
+        ),
+      ];
+      var archivedSessions = <ChatSession>[];
+
+      await _pumpShell(tester, (cmd) async {
+        cmds.add(cmd);
+        switch (cmd) {
+          case DesktopCommandSessions(archived: true):
+            return DesktopReplySessions(
+              settings: _sampleSettings(withPlanner: false),
+              workspaces: const [
+                Workspace(workspaceId: 1, name: 'Flint', rootPath: r'D:\Flint'),
+              ],
+              sessions: archivedSessions,
+            );
+          case DesktopCommandSessions():
+            return DesktopReplySessions(
+              settings: _sampleSettings(withPlanner: false),
+              workspaces: const [
+                Workspace(workspaceId: 1, name: 'Flint', rootPath: r'D:\Flint'),
+              ],
+              sessions: activeSessions,
+            );
+          case DesktopCommandRenameSession(:final sessionId, :final title):
+            activeSessions = [
+              for (final s in activeSessions)
+                if (s.sessionId == sessionId)
+                  ChatSession(
+                    sessionId: s.sessionId,
+                    workspaceId: s.workspaceId,
+                    label: title,
+                    after: s.after,
+                    pinned: s.pinned,
+                  )
+                else
+                  s,
+            ];
+            return const DesktopReplyAccepted();
+          case DesktopCommandPinSession(:final sessionId, :final pinned):
+            activeSessions = [
+              for (final s in activeSessions)
+                if (s.sessionId == sessionId)
+                  ChatSession(
+                    sessionId: s.sessionId,
+                    workspaceId: s.workspaceId,
+                    label: s.label,
+                    after: s.after,
+                    pinned: pinned,
+                  )
+                else
+                  s,
+            ];
+            return const DesktopReplyAccepted();
+          case DesktopCommandArchiveSession(:final sessionId, :final archived):
+            if (archived) {
+              final target = activeSessions.firstWhere(
+                (s) => s.sessionId == sessionId,
+              );
+              activeSessions = activeSessions
+                  .where((s) => s.sessionId != sessionId)
+                  .toList();
+              archivedSessions = [
+                ChatSession(
+                  sessionId: target.sessionId,
+                  workspaceId: target.workspaceId,
+                  label: target.label,
+                  after: target.after,
+                  archived: true,
+                ),
+              ];
+            } else {
+              final target = archivedSessions.firstWhere(
+                (s) => s.sessionId == sessionId,
+              );
+              archivedSessions = archivedSessions
+                  .where((s) => s.sessionId != sessionId)
+                  .toList();
+              activeSessions = [
+                ChatSession(
+                  sessionId: target.sessionId,
+                  workspaceId: target.workspaceId,
+                  label: target.label,
+                  after: target.after,
+                ),
+              ];
+            }
+            return const DesktopReplyAccepted();
+          case DesktopCommandExportSession():
+            return const DesktopReplyExported(
+              content: '# Part1\n',
+              nextAfter: 1,
+              through: 2,
+            );
+          case DesktopCommandContinueExport():
+            return const DesktopReplyExported(
+              content: 'Part2\n',
+              nextAfter: null,
+              through: 2,
+            );
+          case DesktopCommandDeleteSession(:final sessionId):
+            activeSessions = activeSessions
+                .where((s) => s.sessionId != sessionId)
+                .toList();
+            archivedSessions = archivedSessions
+                .where((s) => s.sessionId != sessionId)
+                .toList();
+            return const DesktopReplyAccepted();
+          default:
+            return const DesktopReplyAccepted();
+        }
+      });
+
+      // Hover session in sidebar -> reveals menu button without covering idle titles.
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+
+      Future<void> hoverSession(String label) async {
+        final target = find.descendant(
+          of: find.byType(FlintSidebar),
+          matching: find.text(label),
+        );
+        await mouse.moveTo(tester.getCenter(target));
+        await tester.pumpAndSettle();
+      }
+
+      await tester.tap(
+        find.descendant(
+          of: find.byType(FlintSidebar),
+          matching: find.text('新对话'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Pin session via action menu.
+      await hoverSession('新对话');
+      await tester.tap(find.byKey(const ValueKey('session-menu-s-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('置顶会话'));
+      await tester.pumpAndSettle();
+      expect(cmds.whereType<DesktopCommandPinSession>().single.pinned, isTrue);
+
+      // 2. Two-page Markdown export concatenates pages to clipboard.
+      await hoverSession('新对话');
+      await tester.tap(find.byKey(const ValueKey('session-menu-s-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('导出 Markdown'));
+      await tester.pumpAndSettle();
+      expect(copiedText, '# Part1\nPart2\n');
+      expect(cmds.whereType<DesktopCommandContinueExport>(), hasLength(1));
+
+      // 3. Top-bar double-click inline rename (top bar is outside FlintSidebar).
+      final topTitle = find.text('新对话').last;
+      await tester.tap(topTitle);
+      await tester.pump(const Duration(milliseconds: 40));
+      await tester.tap(topTitle);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('top-title-editor')), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('top-title-editor')),
+        '重构架构讨论',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(
+        cmds.whereType<DesktopCommandRenameSession>().last.title,
+        '重构架构讨论',
+      );
+
+      // 4. Archive session -> expand 已归档 -> restore session.
+      await hoverSession('重构架构讨论');
+      await tester.tap(find.byKey(const ValueKey('session-menu-s-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('归档会话'));
+      await tester.pumpAndSettle();
+      expect(
+        cmds.whereType<DesktopCommandArchiveSession>().last.archived,
+        isTrue,
+      );
+
+      await tester.tap(find.text('已归档'));
+      await tester.pumpAndSettle();
+      expect(find.text('重构架构讨论'), findsOneWidget);
+
+      await tester.tap(find.text('重构架构讨论'));
+      await tester.pumpAndSettle();
+      await hoverSession('重构架构讨论');
+      await tester.tap(find.byKey(const ValueKey('session-menu-s-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('恢复会话'));
+      await tester.pumpAndSettle();
+      expect(
+        cmds.whereType<DesktopCommandArchiveSession>().last.archived,
+        isFalse,
+      );
+
+      // 5. The centered dialog must allow cancellation before any deletion.
+      await hoverSession('重构架构讨论');
+      await tester.tap(find.byKey(const ValueKey('session-menu-s-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除会话'));
+      await tester.pumpAndSettle();
+      expect(cmds.whereType<DesktopCommandDeleteSession>(), isEmpty);
+      expect(find.textContaining('删除对话「'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.text('确认删除'), findsNothing);
+      expect(cmds.whereType<DesktopCommandDeleteSession>(), isEmpty);
+      await hoverSession('重构架构讨论');
+      await tester.tap(find.byKey(const ValueKey('session-menu-s-1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除会话'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('确认删除'));
+      await tester.pumpAndSettle();
+      expect(cmds.whereType<DesktopCommandDeleteSession>(), hasLength(1));
+
+      // Advance past auto-dismiss notice timer so no timers remain pending.
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'T6 Global search palette queries FTS5, highlights U+0002/U+0003 spans, jumps to session, and composer uploads chunked PNG images',
+    (tester) async {
+      // Valid 1x1 transparent PNG bytes.
+      final tinyPng = Uint8List.fromList(const [
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+        0x49,
+        0x48,
+        0x44,
+        0x52,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x08,
+        0x06,
+        0x00,
+        0x00,
+        0x00,
+        0x1F,
+        0x15,
+        0xC4,
+        0x89,
+        0x00,
+        0x00,
+        0x00,
+        0x0A,
+        0x49,
+        0x44,
+        0x41,
+        0x54,
+        0x78,
+        0x9C,
+        0x63,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x05,
+        0x00,
+        0x01,
+        0x0D,
+        0x0A,
+        0x2D,
+        0xB4,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x49,
+        0x45,
+        0x4E,
+        0x44,
+        0xAE,
+        0x42,
+        0x60,
+        0x82,
+      ]);
+      expect(detectImageMime(tinyPng), 'image/png');
+      expect(detectImageMime(Uint8List.fromList(const [1, 2, 3, 4])), isNull);
+
+      final cmds = <DesktopCommand>[];
+      await tester.binding.setSurfaceSize(const Size(1280, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: FlintShell(
+            dark: false,
+            onToggleTheme: () {},
+            pickImages: () async => [
+              PendingImage(
+                id: 'img-test-1',
+                name: 'shot.png',
+                mimeType: 'image/png',
+                bytes: tinyPng,
+              ),
+            ],
+            command: (cmd) async {
+              cmds.add(cmd);
+              return switch (cmd) {
+                DesktopCommandSessions() => DesktopReplySessions(
+                  settings: _sampleSettings(withPlanner: false),
+                  workspaces: const [
+                    Workspace(
+                      workspaceId: 1,
+                      name: 'Flint',
+                      rootPath: r'D:\Flint',
+                    ),
+                  ],
+                  sessions: [
+                    ChatSession(
+                      sessionId: 's-1',
+                      workspaceId: 1,
+                      label: '当前会话',
+                      after: WireU64('0'),
+                    ),
+                  ],
+                ),
+                DesktopCommandSearchHistory() =>
+                  const DesktopReplySearchResults(
+                    results: [
+                      SearchHit(
+                        sessionId: 's-found',
+                        turnNo: 3,
+                        title: '历史命中会话',
+                        snippet: '检查 \u0002FTS5\u0003 检索延迟',
+                      ),
+                    ],
+                  ),
+                DesktopCommandUploadImage(:final offset, :final dataBase64) =>
+                  DesktopReplyImageProgress(
+                    nextOffset: offset + base64Decode(dataBase64).length,
+                  ),
+                _ => const DesktopReplyAccepted(),
+              };
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Open global search palette -> query FTS5 -> jump to hit session.
+      await tester.tap(find.byKey(const ValueKey('global-search-toggle')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('search-palette-input')),
+        'FTS5',
+      );
+      await tester.pump(const Duration(milliseconds: 180));
+      await tester.pumpAndSettle();
+
+      expect(cmds.whereType<DesktopCommandSearchHistory>(), hasLength(1));
+      expect(find.text('历史命中会话'), findsOneWidget);
+      expect(find.text('第 3 轮'), findsOneWidget);
+
+      await tester.tap(find.text('历史命中会话'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('search-palette-input')), findsNothing);
+
+      // 2. Attach PNG image and send -> verifies UploadImage + SendWithImages.
+      await tester.tap(find.byKey(const ValueKey('composer-add-image')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('img-thumb-img-test-1')),
+        findsOneWidget,
+      );
+
+      await tester.enterText(find.byType(TextField).last, '看下这张图');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pumpAndSettle();
+
+      expect(cmds.whereType<DesktopCommandUploadImage>(), hasLength(1));
+      final sendWithImages = cmds.whereType<DesktopCommandSendWithImages>();
+      expect(sendWithImages, hasLength(1));
+      expect(sendWithImages.single.imageIds, ['img-test-1']);
+      expect(find.byKey(const ValueKey('img-thumb-img-test-1')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'T8 Git inspector loads branches and remotes, discloses full L3 push approval, resolves on same review session, and reports compareUrl',
+    (tester) async {
+      final cmds = <DesktopCommand>[];
+      await _pumpShell(tester, (cmd) async {
+        cmds.add(cmd);
+        return switch (cmd) {
+          DesktopCommandSessions() => DesktopReplySessions(
+            settings: _sampleSettings(withPlanner: false),
+            workspaces: const [
+              Workspace(workspaceId: 1, name: 'Flint', rootPath: r'D:\Flint'),
+            ],
+            sessions: const [],
+          ),
+          DesktopCommandGitBranches() => const DesktopReplyGitBranches(
+            branches: [
+              GitBranch(
+                name: 'main',
+                remote: false,
+                current: true,
+                ahead: 1,
+                behind: 0,
+              ),
+              GitBranch(name: 'feat/ui', remote: false, current: false),
+            ],
+          ),
+          DesktopCommandGitRemotes() => const DesktopReplyGitRemotes(
+            remotes: [
+              GitRemote(
+                name: 'origin',
+                url: 'https://github.com/example/flint.git',
+              ),
+            ],
+          ),
+          DesktopCommandGitPush() => DesktopReplyGitApproval(
+            requestId: 'git-req-1',
+            operation: 'git_push',
+            target: 'https://github.com/example/flint.git',
+            arguments: const [
+              'origin',
+              'main',
+              'main',
+              'origin/main',
+              'abc12345',
+            ],
+            impact: '推送 1 个本地提交到 origin/main',
+            risk: 'L3 远端写入：将更新远端分支',
+            expiresAtMs: WireU64('9999999999'),
+            commits: const [
+              GitCommit(hash: 'abc123456789', subject: 'feat: desktop polish'),
+            ],
+          ),
+          DesktopCommandResolveGit() => const DesktopReplyGitResult(
+            operation: 'git_push',
+            head: 'abc123456789',
+            compareUrl: 'https://github.com/example/flint/compare/main',
+          ),
+          _ => const DesktopReplyAccepted(),
+        };
+      });
+
+      // Open right inspector and switch to Git via the clean panel dropdown.
+      await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('inspector-panel-picker')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Git · 分支与远端推送'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('main'), findsOneWidget);
+      expect(find.text('https://github.com/example/flint.git'), findsOneWidget);
+
+      // Expand push form and trigger L3 push approval.
+      await tester.tap(find.text('推送分支'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('发起 L3 推送审批'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('待审批 · git_push'), findsOneWidget);
+      expect(find.textContaining('L3 远端写入'), findsOneWidget);
+      expect(find.textContaining('feat: desktop polish'), findsOneWidget);
+
+      // Approve execution -> sends ResolveGit(approved: true) and displays Compare PR copy button.
+      await tester.tap(find.text('批准执行'));
+      await tester.pumpAndSettle();
+      final resolve = cmds.whereType<DesktopCommandResolveGit>().single;
+      expect(resolve.requestId, 'git-req-1');
+      expect(resolve.approved, isTrue);
+      expect(find.text('复制 PR 链接'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'T10 Settings manages MCP registration approval and persisted shortcuts, and composer expands slash prompt templates',
+    (tester) async {
+      final cmds = <DesktopCommand>[];
+      var mcpServers = <McpServer>[];
+      var settings = _sampleSettings(withPlanner: false);
+
+      await _pumpShell(tester, (cmd) async {
+        cmds.add(cmd);
+        switch (cmd) {
+          case DesktopCommandSessions():
+            return DesktopReplySessions(
+              settings: settings,
+              workspaces: const [
+                Workspace(workspaceId: 1, name: 'Flint', rootPath: r'D:\Flint'),
+              ],
+              sessions: const [],
+            );
+          case DesktopCommandPromptTemplates():
+            return const DesktopReplyPromptTemplates(
+              templates: [
+                PromptTemplate(
+                  name: 'review',
+                  content: '请审查最近提交的潜在风险与测试缺口。',
+                  workspaceId: 1,
+                ),
+              ],
+            );
+          case DesktopCommandMcpServers():
+            return DesktopReplyMcpServers(servers: mcpServers);
+          case DesktopCommandRegisterMcp(:final server):
+            return DesktopReplyMcpApproval(
+              requestId: 'mcp-req-1',
+              server: server,
+              digest: '1234abcd',
+              risk: '本地 stdio 可执行文件将在用户上下文运行',
+              expiresAtMs: WireU64('9999999999'),
+            );
+          case DesktopCommandResolveMcp(:final approved):
+            if (approved) {
+              mcpServers = const [
+                McpServer(
+                  id: 'docs',
+                  program: r'D:\tools\mcp.exe',
+                  arguments: ['--stdio'],
+                  readOnly: true,
+                ),
+              ];
+            }
+            return const DesktopReplyAccepted();
+          case DesktopCommandSetShortcuts(:final shortcuts):
+            settings = DesktopSettings(
+              shortcuts: shortcuts,
+              providers: settings.providers,
+              models: settings.models,
+              routing: settings.routing,
+              leftWidth: settings.leftWidth,
+              rightWidth: settings.rightWidth,
+            );
+            return DesktopReplySettings(settings: settings);
+          default:
+            return const DesktopReplyAccepted();
+        }
+      });
+
+      // 1. Composer slash template picker expands on '/rev' and inserts content.
+      final composerField = find.byType(TextField).last;
+      await tester.enterText(composerField, '/rev');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('slash-tpl-review')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('slash-tpl-review')));
+      await tester.pumpAndSettle();
+      expect(find.text('请审查最近提交的潜在风险与测试缺口。'), findsOneWidget);
+
+      // 2. Open Settings -> MCP 服务 -> register & approve.
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('MCP 服务'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('添加服务'));
+      await tester.pumpAndSettle();
+
+      final mcpFields = find.descendant(
+        of: find.byType(FlintSettings),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(mcpFields.at(1), 'docs');
+      await tester.enterText(mcpFields.at(2), r'D:\tools\mcp.exe');
+      await tester.enterText(mcpFields.at(3), '--stdio');
+      await tester.pump();
+      await tester.tap(find.text('发起审批登记'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('待确认登记 · docs'), findsOneWidget);
+      expect(find.textContaining('1234abcd'), findsOneWidget);
+
+      await tester.tap(find.text('批准登记'));
+      await tester.pumpAndSettle();
+      final resolveMcp = cmds.whereType<DesktopCommandResolveMcp>().single;
+      expect(resolveMcp.requestId, 'mcp-req-1');
+      expect(resolveMcp.approved, isTrue);
+      expect(find.text('docs'), findsOneWidget);
+
+      // 3. Switch to 常规与快捷键 -> save custom shortcuts.
+      await tester.tap(find.text('常规与快捷键'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('保存快捷键'));
+      await tester.pumpAndSettle();
+      expect(cmds.whereType<DesktopCommandSetShortcuts>(), hasLength(1));
+    },
+  );
+
+  testWidgets(
+    'UX Polish: quick archive button, FullAuto approval mode toggle, ToolStarted detail file badge, FlintPlanCard, and non-Git calm state',
+    (tester) async {
+      final cmds = <DesktopCommand>[];
+      await _pumpShell(tester, (cmd) async {
+        cmds.add(cmd);
+        return switch (cmd) {
+          DesktopCommandSessions() => DesktopReplySessions(
+            settings: _sampleSettings(withPlanner: false),
+            workspaces: const [
+              Workspace(
+                workspaceId: 1,
+                name: 'AI Tank Battle',
+                rootPath: r'D:\project\AI Tank Battle',
+              ),
+            ],
+            sessions: [
+              ChatSession(
+                sessionId: 's-ux',
+                workspaceId: 1,
+                label: '优化对战引擎',
+                after: WireU64('0'),
+              ),
+            ],
+          ),
+          DesktopCommandWorkspaceStatus() => const DesktopReplyWorkspaceStatus(
+            branch: null,
+            direct: true,
+          ),
+          DesktopCommandCreate() => DesktopReplyCreated(
+            session: ChatSession(
+              sessionId: 's-new',
+              workspaceId: 1,
+              label: '新对话',
+              after: WireU64('0'),
+            ),
+          ),
+          _ => const DesktopReplyAccepted(),
+        };
+      });
+
+      // 1. Switch approval mode in composer from 受控审批 to 自主执行 and send.
+      await tester.tap(find.byKey(const ValueKey('approval-mode-picker')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('自主执行 · 工作区内自动运行'));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField).last, '自动优化物理碰撞');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pumpAndSettle();
+      final sent = cmds.whereType<DesktopCommandSend>().single;
+      expect(sent.mode, AgentMode.fullAuto);
+
+      // 2. Quick-archive button reveals on hover and archives directly in 1 click.
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      final uxSession = find.descendant(
+        of: find.byType(FlintSidebar),
+        matching: find.text('优化对战引擎'),
+      );
+      await tester.tap(uxSession);
+      await tester.pumpAndSettle();
+      await mouse.moveTo(tester.getCenter(uxSession));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('session-quick-archive-s-ux')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        cmds.whereType<DesktopCommandArchiveSession>().last.archived,
+        isTrue,
+      );
+
+      // 3. Non-Git workspace shows calm empty state in Git panel via picker.
+      await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('inspector-panel-picker')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Git · 分支与远端推送'));
+      await tester.pumpAndSettle();
+      expect(find.text('当前工作区未初始化 Git'), findsOneWidget);
+
+      // 4. Verify ToolStarted detail renders filename badge + FlintPlanCard checklist.
+      final ctrl = _makeController(id: 's-plan');
+      addTearDown(ctrl.dispose);
+      ctrl.synchronize(
+        const HistoryPage(
+          sessionId: 's-plan',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '优化代码',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-plan',
+          1,
+          const PayloadPlanUpdated(
+            stepId: 's1',
+            description: '检查物理碰撞热点',
+            state: StepState.completed,
+          ),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-plan',
+          2,
+          const PayloadPlanUpdated(
+            stepId: 's2',
+            description: '优化回放渲染路径',
+            state: StepState.running,
+          ),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-plan',
+          3,
+          const PayloadToolStarted(
+            callId: 'c-1',
+            tool: 'read_lines',
+            detail: 'src/ui/useBattle.ts #L1-120',
+          ),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-plan',
+          4,
+          PayloadToolCompleted(
+            callId: 'c-1',
+            success: true,
+            output: InlineText('export function useBattle() { return 1; }'),
+          ),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-plan',
+          5,
+          const PayloadToolStarted(
+            callId: 'c-2',
+            tool: 'apply_patch',
+            detail: 'src/ui/useBattle.ts',
+          ),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-plan',
+          6,
+          PayloadToolCompleted(
+            callId: 'c-2',
+            success: true,
+            output: InlineText('@@ -1,1 +1,2 @@\n-old\n+new1\n+new2'),
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: FlintTranscript(
+              session: ctrl,
+              onOpenChanges: () {},
+              onQuoteSelection: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('任务进度'), findsOneWidget);
+      expect(find.text('1/2'), findsOneWidget);
+      expect(find.text('检查物理碰撞热点'), findsOneWidget);
+      expect(find.text('优化回放渲染路径'), findsOneWidget);
+      expect(find.text('已更改 1 个文件'), findsOneWidget);
+      expect(find.text('审查'), findsOneWidget);
+
+      await tester.tap(find.textContaining('已读取 1 项 · 已修改 1 个文件'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('TS'), findsWidgets);
+      expect(find.text('useBattle.ts #L1-120'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 3));
+    },
+  );
+
+  testWidgets(
+    'FlintPlanCard summarizes verbose multi-paragraph steps, expands detail on tap, and collapses when complete',
+    (tester) async {
+      final verbose =
+          '1. 重构侧边栏交互与选中态\n请仔细检查 sidebar.dart 的滑块偏移测量逻辑，并在会话置顶重排时立即同步高亮条。';
+      final summary = summarizePlanStep(verbose);
+      expect(summary.title, '重构侧边栏交互与选中态');
+      expect(summary.detail, contains('sidebar.dart'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: FlintPlanCard(
+              running: true,
+              steps: [
+                PayloadPlanUpdated(
+                  stepId: 's1',
+                  description: verbose,
+                  state: StepState.running,
+                ),
+                const PayloadPlanUpdated(
+                  stepId: 's2',
+                  description: '验证全部测试通过',
+                  state: StepState.pending,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('重构侧边栏交互与选中态'), findsOneWidget);
+      expect(find.textContaining('滑块偏移测量逻辑'), findsNothing);
+
+      // Tapping the verbose step unfolds its detail block.
+      await tester.tap(find.text('重构侧边栏交互与选中态'));
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(find.textContaining('滑块偏移测量逻辑'), findsOneWidget);
+
+      // When all steps finish and running is false, the card auto-collapses.
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: const Scaffold(
+            body: FlintPlanCard(
+              running: false,
+              steps: [
+                PayloadPlanUpdated(
+                  stepId: 's1',
+                  description: '步骤一',
+                  state: StepState.completed,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1/1'), findsOneWidget);
+      expect(find.text('步骤一'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Sidebar search clear button clears query and New Session inherits active session workspace',
+    (tester) async {
+      await _pumpShell(tester, (cmd) async {
+        return switch (cmd) {
+          DesktopCommandSessions() => DesktopReplySessions(
+            settings: _sampleSettings(),
+            workspaces: const [
+              Workspace(workspaceId: 1, name: 'RepoA', rootPath: r'D:\a'),
+              Workspace(workspaceId: 2, name: 'RepoB', rootPath: r'D:\b'),
+            ],
+            sessions: [
+              ChatSession(
+                sessionId: 's-a',
+                workspaceId: 1,
+                label: '甲项目对话',
+                after: WireU64('0'),
+              ),
+              ChatSession(
+                sessionId: 's-b',
+                workspaceId: 2,
+                label: '乙项目对话',
+                after: WireU64('0'),
+              ),
+            ],
+          ),
+          DesktopCommandWorkspaceStatus() => const DesktopReplyWorkspaceStatus(
+            branch: 'main',
+          ),
+          _ => const DesktopReplyAccepted(),
+        };
+      });
+
+      // Enter search text -> clear button appears and resets query.
+      final searchField = find.descendant(
+        of: find.byType(FlintSidebar),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(searchField, '乙项目');
+      await tester.pumpAndSettle();
+      expect(find.text('甲项目对话'), findsNothing);
+      expect(find.text('乙项目对话'), findsOneWidget);
+      await tester.tap(find.byTooltip('清空搜索'));
+      await tester.pumpAndSettle();
+      expect(find.text('甲项目对话'), findsOneWidget);
+
+      // Select session in RepoB, then click top-level 新建会话 -> stays in RepoB.
+      await tester.tap(find.text('乙项目对话'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('新建会话'));
+      await tester.pumpAndSettle();
+      expect(find.text('在 RepoB 中开始工作'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'extractAiChoicePrompt detects numbered AI options and FlintChoicePopupCard dispatches or fills',
+    (tester) async {
+      const reply = '''可以继续。我已查看当前工作区。
+
+请告诉我接下来继续哪一项：
+1. 优化多 AI 对战性能，解决卡顿问题。
+2. 优化 Gemini 坦克 AI 策略。
+3. 修复游戏逻辑或界面问题。
+
+直接回复编号即可。''';
+
+      final parsed = extractAiChoicePrompt(reply);
+      expect(parsed, isNotNull);
+      expect(parsed!.prompt, '请告诉我接下来继续哪一项');
+      expect(parsed.options, hasLength(3));
+      expect(parsed.options[0].key, '1');
+      expect(parsed.options[0].title, '优化多 AI 对战性能，解决卡顿问题');
+
+      // Plain tutorial steps without selection intent should NOT trigger popup.
+      const tutorial = '''安装步骤如下：
+1. 安装 Rust 工具链。
+2. 运行 cargo build。''';
+      expect(extractAiChoicePrompt(tutorial), isNull);
+
+      String? sent;
+      String? filled;
+      var dismissed = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 680,
+                child: FlintChoicePopupCard(
+                  choice: parsed,
+                  onSelect: (v) => sent = v,
+                  onFill: (v) => filled = v,
+                  onDismiss: () => dismissed = true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('ai-choice-opt-2')));
+      await tester.pump();
+      expect(sent, '2. 优化 Gemini 坦克 AI 策略');
+
+      // Hover option 1 -> reveals 填入 button.
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(
+        tester.getCenter(find.byKey(const ValueKey('ai-choice-opt-1'))),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('填入').first);
+      await tester.pump();
+      expect(filled, '1. 优化多 AI 对战性能，解决卡顿问题');
+
+      await tester.tap(find.byKey(const ValueKey('ai-choice-dismiss')));
+      await tester.pump();
+      expect(dismissed, isTrue);
+    },
+  );
+
+  testWidgets(
+    'Single-model plain-text reply remains visible after snapshot publication without workflow stages',
+    (tester) async {
+      final ctrl = _makeController(id: 's-plain-reply');
+      addTearDown(ctrl.dispose);
+
+      // Simulate streaming plain text (no thinking, no tool calls) followed by
+      // history snapshot publication with assistantText populated.
+      ctrl.synchronize(
+        const HistoryPage(
+          sessionId: 's-plain-reply',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '你好',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-plain-reply',
+          1,
+          const PayloadTextDelta(text: '你好！请问有什么我可以帮你的？'),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-plain-reply',
+          2,
+          const PayloadTaskStateChanged(state: TaskState.completed),
+        ),
+      );
+      ctrl.synchronize(
+        const HistoryPage(
+          sessionId: 's-plain-reply',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '你好',
+              assistantText: '你好！请问有什么我可以帮你的？',
+              askState: AskState.answered,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(body: FlintTranscript(session: ctrl)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Must render once (never vanish when publishedText arrives alongside text timeline).
+      expect(find.text('你好！请问有什么我可以帮你的？'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Orchestrated reply renders authoritative publishedText even after whitespace delta and labels Planner vs Executor handoff',
+    (tester) async {
+      final ctrl = _makeController(id: 's-orch-display');
+      addTearDown(ctrl.dispose);
+
+      ctrl.synchronize(
+        const HistoryPage(
+          sessionId: 's-orch-display',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '优化项目',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      // 1. Planner emits a stray whitespace delta + planning thought + delegate_task.
+      ctrl.accept(
+        _evt(
+          's-orch-display',
+          1,
+          const PayloadUsageUpdated(
+            usage: Usage(
+              requestId: 'req-p1',
+              provider: 'openai',
+              model: 'gpt-6.3-astra',
+              role: ModelRole.planner,
+              confidence: Confidence.unknown,
+            ),
+          ),
+        ),
+      );
+      ctrl.accept(_evt('s-orch-display', 2, const PayloadTextDelta(text: ' ')));
+      ctrl.accept(
+        _evt('s-orch-display', 3, const PayloadThinkingDelta(text: '拆解优化方案')),
+      );
+      ctrl.accept(
+        _evt(
+          's-orch-display',
+          4,
+          const PayloadToolStarted(
+            callId: 't-1',
+            tool: 'delegate_task',
+            detail: '优化 src/game/bot-pool.ts 的并发池稳定性。',
+          ),
+        ),
+      );
+      // 2. Switch to Executor model -> thinking + file edit.
+      ctrl.accept(
+        _evt(
+          's-orch-display',
+          5,
+          const PayloadUsageUpdated(
+            usage: Usage(
+              requestId: 'req-e1',
+              provider: 'ds',
+              model: 'deepseek-flash',
+              role: ModelRole.executor,
+              confidence: Confidence.unknown,
+            ),
+          ),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-orch-display',
+          6,
+          const PayloadThinkingDelta(text: '定位 bot-pool.ts 竞态'),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-orch-display',
+          7,
+          const PayloadToolStarted(
+            callId: 't-2',
+            tool: 'replace_in_file',
+            detail: 'src/game/bot-pool.ts',
+          ),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-orch-display',
+          8,
+          PayloadToolCompleted(
+            callId: 't-2',
+            success: true,
+            output: InlineText(
+              'Replaced 1 occurrence(s) in src/game/bot-pool.ts (+2 -1)',
+            ),
+          ),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-orch-display',
+          9,
+          PayloadToolCompleted(
+            callId: 't-1',
+            success: true,
+            output: InlineText(
+              '{"step_id":"step-1","workspace_verified":true}',
+            ),
+          ),
+        ),
+      );
+      // 3. Snapshot arrives BEFORE trailing TextDelta (the exact chat-24 race!).
+      ctrl.synchronize(
+        const HistoryPage(
+          sessionId: 's-orch-display',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '优化项目',
+              assistantText: '已完成项目梳理与稳定性优化。',
+              askState: AskState.answered,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-orch-display',
+          10,
+          const PayloadTextDelta(text: '已完成项目梳理与稳定性优化。'),
+        ),
+      );
+      ctrl.accept(
+        _evt(
+          's-orch-display',
+          11,
+          const PayloadTaskStateChanged(state: TaskState.completed),
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(body: FlintTranscript(session: ctrl)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Final authoritative answer MUST be visible once!
+      expect(find.text('已完成项目梳理与稳定性优化。'), findsOneWidget);
+      // Collapsed workflow header notes dual-model collaboration; expanding shows both models.
+      expect(find.textContaining('双模型协作'), findsOneWidget);
+      await tester.tap(find.textContaining('双模型协作'));
+      await tester.pumpAndSettle();
+      expect(find.text('主力规划'), findsOneWidget);
+      expect(find.text('gpt-6.3-astra'), findsOneWidget);
+      expect(find.text('执行模型'), findsOneWidget);
+      expect(find.text('deepseek-flash'), findsOneWidget);
+      await tester.tap(find.text('已执行 1 项工具'));
+      await tester.pumpAndSettle();
+      expect(find.text('委派子任务'), findsOneWidget);
+    },
+  );
+}

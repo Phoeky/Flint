@@ -1,0 +1,140 @@
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  FLUTTER_SUPPRESS_ANALYTICS: "true"
+  FLUTTER_VERSION: "3.50.4"
+  MSBUILDDISABLENODEREUSE: "1"
+
+jobs:
+  windows-full:
+    name: Windows x64 (Rust, Dart protocol, Flutter Desktop, NSIS)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      # rustup reads rust-toolchain.toml, including rustfmt and clippy.
+      - name: Check toolchain and Git support
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version
+          cargo --version
+          git --no-lazy-fetch --version
+
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Resolve locked Flutter dependencies
+        working-directory: apps/desktop
+        run: flutter pub get --enforce-lockfile
+
+      - name: Rust workspace and Dart round trips
+        run: cargo test --workspace --locked
+
+      - name: Check generated Dart bindings
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo run --locked -p flint-protocol --example export_dart
+          git diff --exit-code -- apps/desktop/lib/generated/protocol.dart
+
+      - name: Flutter format, analysis and tests
+        working-directory: apps/desktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dart format --output=none --set-exit-if-changed lib test
+          flutter analyze --no-pub
+          flutter test --no-pub -r compact
+
+      - name: Build release binaries, Flutter Windows and portable archive
+        run: ./scripts/package-release.ps1 -Version ci-smoke
+
+      - name: Verify bundle, archive, checksums and installer inputs
+        run: ./scripts/build-installer.ps1 -Version ci-smoke -ValidateOnly
+
+      - name: Compile per-user installer with NSIS 3
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) {
+            choco install nsis --yes --no-progress
+          }
+          ./scripts/build-installer.ps1 -Version ci-smoke -MakeNsisPath $compiler
+          ./scripts/build-installer.ps1 -Version ci-smoke -ValidateOnly
+
+  unix-cross-check:
+    name: ${{ matrix.name }} (Rust workspace and Dart protocol)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu x64
+            os: ubuntu-latest
+            arch: x86_64
+          - name: macOS arm64
+            os: macos-latest
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check native architecture and pinned toolchain
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          rustc --version
+          cargo --version
+          git --no-lazy-fetch --version
+
+      # The Linux daemon test starts its own bus and disposable login collection.
+      - name: Install Secret Service integration test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates dbus-daemon gnome-keyring libglib2.0-bin libsecret-tools
+
+      # export_dart is a Cargo test target. Both Unix jobs need the same Dart SDK.
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Resolve locked Dart dependencies for protocol fixtures
+        working-directory: apps/desktop
+        run: flutter pub get --enforce-lockfile
+
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run all native workspace tests
+        run: |
+          # Keep test socket paths short, including on macOS.
+          export TMPDIR="$(mktemp -d /tmp/flint-ci.XXXXXXXX)"
+          cargo test --workspace --locked

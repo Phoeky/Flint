@@ -1,0 +1,175 @@
+//! A single bounded turn per response. No routing metadata, raw events,
+//! workspace paths, snapshots or approval arguments enter the export.
+use super::{ApiKey, Desktop, DesktopReply, Result, key_for, rejected, unavailable};
+use flint_protocol::ExportFormat;
+use flint_storage::StoredText;
+use serde_json::json;
+
+pub(crate) fn redact(text: &str, keys: &[ApiKey]) -> String {
+    let mut pem = false;
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        let lower = line.to_ascii_lowercase();
+        pem |= lower.contains(concat!("-----be", "gin "))
+            && lower.contains(concat!("priv", "ate key"));
+        let sensitive = pem
+            || keys.iter().any(|key| key.occurs_in(line))
+            || [
+                concat!("api ", "key"),
+                concat!("api ", "token"),
+                concat!("tok", "en="),
+                concat!("tok", "en:"),
+                concat!("tok", "en\""),
+                concat!("tok", "en'"),
+                concat!("access_", "token"),
+                concat!("refresh_", "token"),
+                concat!("priv", "ate key"),
+                concat!("pass", "wd"),
+                concat!("s", "k-"),
+                concat!("gh", "p_"),
+                concat!("github_", "pat_"),
+                concat!("ai", "za"),
+                concat!("xo", "xb-"),
+                concat!("session", "id="),
+                concat!("sign", "ature="),
+                concat!("x-amz-", "credential"),
+                concat!("ssh-", "rsa "),
+            ]
+            .iter()
+            .any(|s| lower.contains(s))
+            || (lower.contains("://") && lower.contains('@'));
+        let redacted = if sensitive {
+            "[redacted sensitive output]".to_owned()
+        } else {
+            flint_core::redact_line(line)
+        };
+        out.push_str(&redacted);
+        if line.ends_with('\n') && !redacted.ends_with('\n') {
+            out.push('\n');
+        }
+        if lower.contains(concat!("-----en", "d ")) && lower.contains(concat!("priv", "ate key")) {
+            pem = false;
+        }
+    }
+    out
+}
+
+fn block(content: &mut String, text: &str) {
+    // Indent untrusted text so Markdown viewers cannot load remote images.
+    for line in text.split('\n') {
+        content.push_str("    ");
+        content.push_str(line);
+        content.push('\n');
+    }
+    content.push('\n');
+}
+
+impl Desktop {
+    pub(super) fn export_session(
+        &mut self,
+        session: String,
+        format: ExportFormat,
+        cursor: Option<(u32, u32)>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<DesktopReply> {
+        let id = self.idle_chat(&session)?;
+        let db = &self.owner.history;
+        let through = db.last_turn(&session).map_err(unavailable)?;
+        let after = match cursor {
+            None => 0,
+            Some((n, end)) if n > 0 && n < through && end == through => n,
+            _ => return Err(rejected("导出游标无效或会话已更新，请重新导出")),
+        };
+        let settings = db.desktop_settings().map_err(unavailable)?;
+        let keys = settings
+            .providers
+            .iter()
+            .map(|p| key_for(db, p))
+            .collect::<Result<Vec<_>>>()?;
+        let clean = |text: &str| redact(text, &keys);
+        let mut content = String::new();
+        if after == 0 {
+            let title = clean(&db.chat_title(id).map_err(unavailable)?);
+            let DesktopReply::UsageTotals { totals, .. } =
+                self.usage_totals(session.clone(), &cancelled)?
+            else {
+                return Err(unavailable(()));
+            };
+            match format {
+                ExportFormat::Json => {
+                    content = format!(
+                        r#"{{"session_id":{},"title":{},"usage":{},"turns":["#,
+                        json!(session),
+                        json!(title),
+                        json!(totals)
+                    );
+                }
+                ExportFormat::Markdown => {
+                    content.push_str("# Flint\n\n");
+                    block(&mut content, &title);
+                    content.push_str("## 用量\n\n");
+                    block(&mut content, &json!(totals).to_string());
+                }
+            }
+        } else if matches!(format, ExportFormat::Json) {
+            content.push(',');
+        }
+        let mut next_after = None;
+        if after < through {
+            let turn = db
+                .next_export_turn(&session, after, through)
+                .map_err(unavailable)?;
+            let user = clean(&turn.user_text);
+            let assistant = clean(&turn.assistant_text);
+            let mut tools = Vec::new();
+            let mut remaining = 256 * 1024;
+            for artifact in turn.artifacts {
+                if cancelled() {
+                    return Err(unavailable(()));
+                }
+                let summary = match artifact.body {
+                    StoredText::Inline(text) => clean(text.as_str()),
+                    StoredText::External { hash, bytes, .. }
+                        if bytes <= 64 * 1024 && bytes <= remaining =>
+                    {
+                        remaining -= bytes;
+                        let data = db.blobs().read_range(hash, 0, bytes).map_err(unavailable)?;
+                        clean(std::str::from_utf8(&data).map_err(unavailable)?)
+                    }
+                    StoredText::External { bytes, preview, .. } => {
+                        format!("{} … ({bytes} bytes)", clean(preview.as_str()))
+                    }
+                };
+                tools.push(json!({"kind":artifact.kind,"summary":summary}));
+            }
+            match format {
+                ExportFormat::Json => content.push_str(
+                    &json!({"turn_no":turn.number,"user":user,"assistant":assistant,"tools":tools})
+                        .to_string(),
+                ),
+                ExportFormat::Markdown => {
+                    content.push_str(&format!("## 第 {} 轮\n\n### 用户\n\n", turn.number));
+                    block(&mut content, &user);
+                    for tool in tools {
+                        content.push_str("### 工具\n\n");
+                        block(
+                            &mut content,
+                            tool["summary"].as_str().ok_or_else(|| unavailable(()))?,
+                        );
+                    }
+                    content.push_str("### 助手\n\n");
+                    block(&mut content, &assistant);
+                }
+            }
+            next_after = (turn.number < through).then_some(turn.number);
+        }
+        if next_after.is_none() && matches!(format, ExportFormat::Json) {
+            content.push_str("]}\n");
+        }
+        Ok(DesktopReply::Exported {
+            content,
+            next_after,
+            through,
+        })
+    }
+}

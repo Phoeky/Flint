@@ -1,0 +1,14 @@
+//! Blocking persistence primitives. Use from a dedicated worker, not an async executor thread.
+mod blob;
+
+pub use blob::{BlobStore, StoredBytes, StoredText, VerifiedBlob};
+
+mod history;
+pub use history::{
+    Artifact, ArtifactKind, AskOutcome, AskState, AskWriter, BeforeImage, ChangeRow, History,
+    HistoryError, NativeEffect, PendingChange, PermissionRequestRecord, PermissionRequestState,
+    PermissionRevocation, SnapshotFile, SnapshotRecord, StopHookCheckRecord, StopHookCheckState,
+    StopHookRunRecord, StopHookRunState, SummaryBatch, Turn, UnconfirmedNativeEffect, UndoFile,
+    UsageRecord, UsageScope, UsageTotals, UsageWrite, WriteBatch,
+};
+pub use history::{CliAdapter, CodePlan, CodeStep, TurnImage, WorktreeRecord, mcp_binding};

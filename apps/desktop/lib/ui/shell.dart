@@ -1,0 +1,3116 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:flutter/physics.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart' hide StepState;
+
+import '../generated/protocol.dart';
+import '../ipc/history_pipe.dart';
+import '../ipc/session_feed.dart';
+import '../session_controller.dart';
+import 'choice_prompt.dart';
+import 'composer.dart';
+import 'inspector.dart';
+import 'primitives.dart';
+import 'search_palette.dart';
+import 'settings.dart';
+import 'sidebar.dart';
+import 'tokens.dart';
+import 'transcript.dart';
+
+/// Clean-sheet 3-pane Flint desktop workbench shell with:
+/// - Gesture-locked 0ms resize handles (`200..360` left, `260..520` right)
+/// - Interruptible critically damped `drawerSpring` sidebars
+/// - Seamless borderless top bar with ONE single Inspector toggle button
+/// - Spacious borderless `FlintWelcome` <-> `FlintTranscript` via `FlintFadeIn`
+/// - Full keyboard shortcuts (`Ctrl+N`, `Ctrl+K`, `Ctrl+B`, `Ctrl+Alt+B`,
+///   `Ctrl+,`, `Ctrl+1..9`, `Esc`)
+class FlintShell extends StatefulWidget {
+  const FlintShell({
+    super.key,
+    required this.dark,
+    required this.onToggleTheme,
+    this.command,
+    this.feedFactory,
+    this.pickWorkspace,
+    this.pickImages,
+  });
+
+  final bool dark;
+  final VoidCallback onToggleTheme;
+  final Future<DesktopReply> Function(DesktopCommand)? command;
+  final SessionFeed Function(ChatSession)? feedFactory;
+  final Future<String?> Function()? pickWorkspace;
+  final Future<List<PendingImage>> Function()? pickImages;
+
+  @override
+  State<FlintShell> createState() => _FlintShellState();
+}
+
+class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
+  static const _windowChannel = MethodChannel('flint/window');
+  static const _minLeft = 200.0;
+  static const _maxLeft = 360.0;
+  static const _minRight = 260.0;
+  static const _maxRight = 520.0;
+
+  final _composerCtrl = TextEditingController();
+  final _composerFocus = FocusNode();
+  final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
+  final _topTitleCtrl = TextEditingController();
+  final _topTitleFocus = FocusNode();
+
+  late final _leftDrawer = AnimationController.unbounded(
+    vsync: this,
+    value: 1.0,
+  );
+  late final _rightDrawer = AnimationController.unbounded(
+    vsync: this,
+    value: 0.0,
+  );
+  late final AnimationController _settingsAnim =
+      AnimationController.unbounded(vsync: this, value: 0.0)
+        ..addStatusListener((_) {
+          if (!_showSettings &&
+              !_settingsAnim.isAnimating &&
+              _settingsAnim.value <= 0.002 &&
+              mounted) {
+            _settingsAnim.value = 0.0;
+            setState(() {});
+          }
+        });
+
+  late final Animation<double> _settingsOpacity = ClampedAnimation(
+    _settingsAnim,
+  );
+  bool _leftOpen = true;
+  bool _rightOpen = false;
+  double _leftWidth = 268.0;
+  double _rightWidth = 380.0;
+  int _inspectorTab = 0;
+  final List<InspectorFilePreview> _openedFiles = [];
+  int _activeFileIndex = 0;
+  String? _focusChangePath;
+  bool _showSettings = false;
+  bool _showSearchPalette = false;
+  bool _hideToTray = true;
+  bool _confirmingQuit = false;
+  int _quitActiveTasks = 0;
+
+  DesktopSettings _settings = const DesktopSettings(
+    providers: [],
+    models: [],
+    routing: RoleRouting(),
+    leftWidth: 268,
+    rightWidth: 380,
+  );
+  List<Workspace> _workspaces = const [];
+  List<ChatSession> _sessions = const [];
+  int? _nextSessionsBefore;
+  bool _loadingMoreSessions = false;
+
+  List<ChatSession> _archivedSessions = const [];
+  int? _nextArchivedBefore;
+  bool _archivedExpanded = false;
+  bool _loadingArchived = false;
+  bool _loadingMoreArchived = false;
+
+  bool _renamingTopTitle = false;
+  String? _notice;
+  String _lastNotice = '';
+  Timer? _noticeTimer;
+
+  bool _connected = false;
+  bool _connecting = true;
+  String? _statusMessage;
+  String? _lastStatusMessage;
+
+  // Draft & active session state
+  // Refreshing page one can evict the selected session from the sidebar.
+  ChatSession? _activeMeta;
+  String? get _selectedSessionId => _activeMeta?.sessionId;
+  double _switchDir = 1.0;
+  Workspace? _draftWorkspace;
+  ModelRef? _draftModel;
+  bool _draftCli = false;
+  final _plannerSessions = <String?>{};
+  final _drafts = <String?, TextEditingValue>{};
+  final _draftImages = <String?, List<PendingImage>>{};
+  final _draftQuotes = <String?, List<PendingQuote>>{};
+  AgentMode _approvalMode = AgentMode.sandboxAuto;
+  int _imageSeq = 0;
+  int _quoteSeq = 0;
+  final _sending = <String?>{};
+  final _selecting = <String>{};
+  final _needsSync = <String>{};
+  final _selectionErrors = <String, String>{};
+  bool get _changing => _selecting.contains(_selectedSessionId);
+  bool get _sendingHere => _sending.contains(_selectedSessionId);
+  bool get _orchestrating => _plannerSessions.contains(_selectedSessionId);
+  String? _sendError;
+  String? _lastSendError;
+  int _lastPending = 0;
+  final Set<String> _dismissedChoices = {};
+  String? _cachedChoiceKey;
+  AiChoicePrompt? _cachedChoice;
+
+  final Map<int, String?> _branches = {};
+  final Map<int, bool> _directWorkspaces = {};
+  List<PromptTemplate> _promptTemplates = const [];
+  int? _promptTemplatesWsId;
+  bool _promptTemplatesLoaded = false;
+  final Map<String, SessionController> _controllers = {};
+  final List<String> _recentIds = [];
+  static const _maxIdleControllers = 2;
+
+  Future<DesktopReply> _exec(DesktopCommand cmd) =>
+      (widget.command ?? HistoryPipe.command)(cmd);
+
+  @override
+  void initState() {
+    super.initState();
+    _windowChannel.setMethodCallHandler(_handleWindowCall);
+    unawaited(_bootstrap());
+  }
+
+  @override
+  void dispose() {
+    _noticeTimer?.cancel();
+    _windowChannel.setMethodCallHandler(null);
+    for (final c in _controllers.values) {
+      c.dispose();
+    }
+    _composerCtrl.dispose();
+    _composerFocus.dispose();
+    _searchCtrl.dispose();
+    _searchFocus.dispose();
+    _topTitleCtrl.dispose();
+    _topTitleFocus.dispose();
+    _leftDrawer.dispose();
+    _rightDrawer.dispose();
+    _settingsAnim.dispose();
+    super.dispose();
+  }
+
+  bool get _hasActiveTasks =>
+      _sending.isNotEmpty ||
+      _controllers.values.any(
+        (c) => c.generating.value != null || c.pendingCount > 0,
+      );
+
+  void _syncHideToTray(bool value) {
+    unawaited(
+      _windowChannel
+          .invokeMethod<void>('setHideToTray', value)
+          .catchError((Object _) {}),
+    );
+  }
+
+  void _toggleHideToTray() {
+    final next = !_hideToTray;
+    setState(() => _hideToTray = next);
+    _syncHideToTray(next);
+  }
+
+  Future<void> _handleWindowCall(MethodCall call) async {
+    if (call.method != 'requestQuit' || !mounted) return;
+    if (_hasActiveTasks) {
+      _promptQuitConfirm(0);
+      return;
+    }
+    try {
+      final reply = await _exec(const DesktopCommandShutdown(force: false))
+          .timeout(const Duration(seconds: 2));
+      if (!mounted) return;
+      if (reply is DesktopReplyShutdownBusy) {
+        _promptQuitConfirm(reply.activeTasks);
+        return;
+      }
+      // Daemon accepted graceful shutdown and is draining/flushing WAL cleanly.
+      await _confirmQuit(stopDaemon: false);
+    } on Object {
+      // Daemon unreachable or already closed; let the host perform fallback cleanup.
+      await _confirmQuit(stopDaemon: true);
+    }
+  }
+
+  void _promptQuitConfirm(int activeTasks) {
+    if (_showSettings) _closeSettings();
+    setState(() {
+      _confirmingQuit = true;
+      _quitActiveTasks = activeTasks;
+    });
+    unawaited(
+      _windowChannel
+          .invokeMethod<void>('restoreWindow')
+          .catchError((Object _) {}),
+    );
+  }
+
+  Future<void> _forceQuitAll() async {
+    try {
+      await _exec(const DesktopCommandShutdown(force: true))
+          .timeout(const Duration(seconds: 2));
+    } on Object {
+      // Pipe may close as the daemon finishes forced drain and exits.
+    }
+    await _confirmQuit(stopDaemon: true);
+  }
+
+  Future<void> _confirmQuit({required bool stopDaemon}) async {
+    if (mounted && _confirmingQuit) {
+      setState(() => _confirmingQuit = false);
+    }
+    try {
+      await _windowChannel.invokeMethod<void>('confirmQuit', <String, Object>{
+        'stopDaemon': stopDaemon,
+      });
+    } on Object {
+      // Native window channel is absent in headless widget tests.
+    }
+  }
+
+  Future<void> _bootstrap() async {
+    setState(() {
+      _connecting = true;
+      _statusMessage = null;
+    });
+    try {
+      final reply = await _exec(const DesktopCommandSessions());
+      if (!mounted) return;
+      if (reply is! DesktopReplySessions) {
+        throw const FormatException('Unexpected sessions reply');
+      }
+      final settings = reply.settings;
+      final leftW = settings.leftWidth.toDouble().clamp(_minLeft, _maxLeft);
+      final rightW = settings.rightWidth.toDouble().clamp(_minRight, _maxRight);
+      setState(() {
+        _connected = true;
+        _connecting = false;
+        _settings = settings;
+        _leftWidth = leftW;
+        _rightWidth = rightW;
+        _workspaces = reply.workspaces ?? const [];
+        _sessions = reply.sessions;
+        _restoreSessions(reply.sessions);
+        _nextSessionsBefore = reply.nextBefore;
+        _draftWorkspace ??= _workspaces.firstOrNull;
+        _draftModel ??= _defaultModelFor(settings);
+      });
+      if (_draftWorkspace case final ws?) {
+        unawaited(_refreshBranch(ws.workspaceId));
+      }
+      unawaited(_refreshPromptTemplates(_draftWorkspace?.workspaceId));
+    } on DesktopDaemonMismatch {
+      if (!mounted) return;
+      setState(() {
+        _connected = false;
+        _connecting = false;
+        _statusMessage =
+            '检测到另一目录的旧版 Flint 后台仍在运行，请先从右下角系统托盘完全退出旧版 Flint 后点击重试。';
+      });
+    } on DesktopDaemonMissing {
+      if (!mounted) return;
+      setState(() {
+        _connected = false;
+        _connecting = false;
+        _statusMessage = '未找到同目录的 flint-daemon.exe，请确认完整解压安装包后点击重试。';
+      });
+    } on Object {
+      if (!mounted) return;
+      setState(() {
+        _connected = false;
+        _connecting = false;
+        _statusMessage = '未连接到本地 Daemon，确认服务运行后点击重试。';
+      });
+    }
+  }
+
+  ModelRef? _defaultModelFor(DesktopSettings settings) {
+    final exec = settings.routing.executor;
+    if (exec != null && settings.resolveModel(exec) != null) {
+      return exec;
+    }
+    return settings.availableModels.firstOrNull?.modelRef;
+  }
+
+  SessionController _ensureController(ChatSession meta) {
+    _recentIds.remove(meta.sessionId);
+    _recentIds.add(meta.sessionId);
+    final existing = _controllers[meta.sessionId];
+    if (existing != null) {
+      _evictIdleControllers(keepId: meta.sessionId);
+      return existing;
+    }
+    final feed =
+        widget.feedFactory?.call(meta) ??
+        SessionFeed(
+          HistoryPipe.desktop,
+          SessionCursor(sessionId: meta.sessionId, after: meta.after),
+        );
+    final ctrl = SessionController(
+      meta.label,
+      feed,
+      command: widget.command ?? HistoryPipe.command,
+    );
+    ctrl.reviewRevision.addListener(_onControllerReviewChanged);
+    _controllers[meta.sessionId] = ctrl;
+    unawaited(ctrl.follow(onReconnect: () => _reconnect(meta.sessionId)));
+    _evictIdleControllers(keepId: meta.sessionId);
+    return ctrl;
+  }
+
+  /// Dispose idle background SessionControllers (and their long-lived Dart
+  /// Isolates & Named Pipe handles) beyond [_maxIdleControllers], while always
+  /// preserving the active session and any running or pending-approval task.
+  void _evictIdleControllers({String? keepId}) {
+    final idle = <String>[];
+    for (final id in _recentIds) {
+      if (id == keepId || id == _selectedSessionId) continue;
+      final ctrl = _controllers[id];
+      if (ctrl == null) continue;
+      if (ctrl.generating.value != null || ctrl.pendingCount > 0) continue;
+      idle.add(id);
+    }
+    while (idle.length > _maxIdleControllers) {
+      final victim = idle.removeAt(0);
+      _recentIds.remove(victim);
+      final ctrl = _controllers.remove(victim);
+      ctrl?.reviewRevision.removeListener(_onControllerReviewChanged);
+      ctrl?.dispose();
+    }
+  }
+
+  void _onControllerReviewChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  Future<void> _refreshBranch(int workspaceId) async {
+    try {
+      final reply = await _exec(
+        DesktopCommandWorkspaceStatus(workspaceId: workspaceId),
+      );
+      if (!mounted) return;
+      if (reply is DesktopReplyWorkspaceStatus) {
+        setState(() {
+          _branches[workspaceId] = reply.branch;
+          _directWorkspaces[workspaceId] = reply.direct == true;
+        });
+      }
+    } on Object {
+      // Branch status is optional decoration.
+    }
+  }
+
+  Future<void> _refreshPromptTemplates(int? workspaceId) async {
+    if (_promptTemplatesLoaded && _promptTemplatesWsId == workspaceId) return;
+    _promptTemplatesWsId = workspaceId;
+    try {
+      final reply = await _exec(
+        DesktopCommandPromptTemplates(workspaceId: workspaceId),
+      );
+      if (!mounted || _promptTemplatesWsId != workspaceId) return;
+      if (reply is DesktopReplyPromptTemplates) {
+        setState(() {
+          _promptTemplates = reply.templates;
+          _promptTemplatesLoaded = true;
+        });
+      }
+    } on Object {
+      // Prompt templates are optional.
+    }
+  }
+
+  ChatSession? _metaFor(String id) {
+    if (_selectedSessionId == id) return _activeMeta;
+    for (final s in _sessions) {
+      if (s.sessionId == id) return s;
+    }
+    for (final s in _archivedSessions) {
+      if (s.sessionId == id) return s;
+    }
+    return null;
+  }
+
+  SessionController? get _activeController =>
+      _selectedSessionId == null ? null : _controllers[_selectedSessionId!];
+
+  Workspace? get _activeWorkspace {
+    final wsId = _selectedSessionId == null
+        ? _draftWorkspace?.workspaceId
+        : _activeMeta?.workspaceId;
+    if (wsId == null) return null;
+    for (final w in _workspaces) {
+      if (w.workspaceId == wsId) return w;
+    }
+    return null;
+  }
+
+  ModelRef? get _activeModel {
+    final meta = _activeMeta;
+    if (meta != null) {
+      return meta.model ?? _defaultModelFor(_settings);
+    }
+    return _draftModel ?? _defaultModelFor(_settings);
+  }
+
+  bool get _activeCli =>
+      _selectedSessionId == null ? _draftCli : _activeMeta?.cli == true;
+
+  bool get _canUseCli {
+    final cli = _activeWorkspace?.cli;
+    return cli != null &&
+        cli.kind == EngineKind.cli &&
+        cli.modes.contains(AgentMode.ask);
+  }
+
+  void _springDrawer(AnimationController ctrl, bool open) {
+    final target = open ? 1.0 : 0.0;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      ctrl.value = target;
+      return;
+    }
+    final sim = SpringSimulation(
+      FlintMotion.drawerSpring,
+      ctrl.value,
+      target,
+      ctrl.velocity,
+      tolerance: const Tolerance(distance: 0.004, velocity: 0.02),
+    );
+    ctrl.animateWith(sim);
+  }
+
+  void _setLeftOpen(bool open) {
+    if (_leftOpen == open) return;
+    setState(() => _leftOpen = open);
+    _springDrawer(_leftDrawer, open);
+  }
+
+  void _setRightOpen(bool open, {int? tab}) {
+    setState(() {
+      _rightOpen = open;
+      if (tab != null) _inspectorTab = tab;
+    });
+    _springDrawer(_rightDrawer, open);
+  }
+
+  void _openSettings() {
+    if (_showSettings) return;
+    setState(() => _showSettings = true);
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _settingsAnim.value = 1.0;
+    } else {
+      _settingsAnim.animateTo(
+        1.0,
+        duration: const Duration(milliseconds: 190),
+        curve: FlintMotion.easeOut,
+      );
+    }
+  }
+
+  void _closeSettings() {
+    if (!_showSettings) return;
+    setState(() => _showSettings = false);
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _settingsAnim.value = 0.0;
+    } else {
+      _settingsAnim.animateTo(
+        0.0,
+        duration: const Duration(milliseconds: 145),
+        curve: FlintMotion.easeExit,
+      );
+    }
+    _composerFocus.requestFocus();
+  }
+
+  void _showSession(ChatSession? session) {
+    final id = session?.sessionId;
+    final old = _selectedSessionId;
+    if (old != id) {
+      _renamingTopTitle = false;
+      _openedFiles.clear();
+      _activeFileIndex = 0;
+      _focusChangePath = null;
+      _composerFocus.unfocus();
+      if (_composerCtrl.text.isNotEmpty) {
+        _drafts[old] = _composerCtrl.value.copyWith(composing: TextRange.empty);
+      }
+      _composerCtrl.value = _drafts.remove(id) ?? TextEditingValue.empty;
+    }
+    _activeMeta = session;
+    _sendError = _selectionErrors[id];
+  }
+
+  void _newSession({Workspace? workspace}) {
+    final targetWs = workspace ?? _activeWorkspace;
+    setState(() {
+      _switchDir = -1.0;
+      _showSession(null);
+      if (targetWs != null) {
+        _chooseWorkspace(targetWs);
+      }
+      _draftModel ??= _defaultModelFor(_settings);
+    });
+    if (targetWs != null) {
+      if (!_branches.containsKey(targetWs.workspaceId)) {
+        unawaited(_refreshBranch(targetWs.workspaceId));
+      }
+      unawaited(_refreshPromptTemplates(targetWs.workspaceId));
+    }
+    _composerFocus.requestFocus();
+  }
+
+  void _selectSession(ChatSession s) {
+    final oldIdx = _selectedSessionId == null
+        ? -1
+        : _sessions.indexWhere((x) => x.sessionId == _selectedSessionId);
+    final newIdx = _sessions.indexWhere((x) => x.sessionId == s.sessionId);
+    _activeController?.cancelParsing();
+    _ensureController(s);
+    setState(() {
+      _switchDir = (oldIdx >= 0 && newIdx >= 0 && newIdx < oldIdx) ? -1.0 : 1.0;
+      _showSession(s);
+    });
+    if (s.workspaceId case final wsId?) {
+      if (!_branches.containsKey(wsId)) unawaited(_refreshBranch(wsId));
+    }
+    unawaited(_refreshPromptTemplates(s.workspaceId));
+  }
+
+  Future<void> _loadMoreSessions() async {
+    final before = _nextSessionsBefore;
+    if (before == null || _loadingMoreSessions) return;
+    setState(() => _loadingMoreSessions = true);
+    try {
+      final reply = await _exec(DesktopCommandSessions(before: before));
+      if (!mounted) return;
+      if (reply is DesktopReplySessions) {
+        setState(() {
+          _sessions = [..._sessions, ...reply.sessions];
+          _restoreSessions(reply.sessions);
+          _nextSessionsBefore = reply.nextBefore;
+        });
+      }
+    } on Object {
+      // Keep current list
+    } finally {
+      if (mounted) setState(() => _loadingMoreSessions = false);
+    }
+  }
+
+  void _showNotice(String message) {
+    _noticeTimer?.cancel();
+    if (!mounted) return;
+    setState(() {
+      _notice = message;
+      _lastNotice = message;
+    });
+    _noticeTimer = Timer(const Duration(milliseconds: 2800), () {
+      if (mounted) setState(() => _notice = null);
+    });
+  }
+
+  Future<void> _refreshSessionCatalog({bool includeArchived = false}) async {
+    try {
+      final reply = await _exec(const DesktopCommandSessions());
+      if (!mounted) return;
+      if (reply is DesktopReplySessions) {
+        setState(() {
+          _settings = reply.settings;
+          _workspaces = reply.workspaces ?? const [];
+          _sessions = reply.sessions;
+          _restoreSessions(reply.sessions);
+          _nextSessionsBefore = reply.nextBefore;
+          if (_draftWorkspace != null &&
+              !_workspaces.any(
+                (w) => w.workspaceId == _draftWorkspace!.workspaceId,
+              )) {
+            _draftWorkspace = _workspaces.firstOrNull;
+          }
+        });
+      }
+      if (includeArchived || _archivedExpanded) {
+        await _loadArchivedSessions();
+      }
+    } on Object {
+      // Keep current catalog if refresh fails transiently.
+    }
+  }
+
+  Future<void> _loadArchivedSessions() async {
+    if (_loadingArchived) return;
+    setState(() => _loadingArchived = true);
+    try {
+      final reply = await _exec(const DesktopCommandSessions(archived: true));
+      if (!mounted) return;
+      if (reply is DesktopReplySessions) {
+        setState(() {
+          _archivedSessions = reply.sessions;
+          _restoreSessions(reply.sessions);
+          _nextArchivedBefore = reply.nextBefore;
+        });
+      }
+    } on Object {
+      // Keep current archived list.
+    } finally {
+      if (mounted) setState(() => _loadingArchived = false);
+    }
+  }
+
+  Future<void> _toggleArchived() async {
+    final next = !_archivedExpanded;
+    setState(() => _archivedExpanded = next);
+    if (next) {
+      await _loadArchivedSessions();
+    }
+  }
+
+  Future<void> _loadMoreArchived() async {
+    final before = _nextArchivedBefore;
+    if (before == null || _loadingMoreArchived) return;
+    setState(() => _loadingMoreArchived = true);
+    try {
+      final reply = await _exec(
+        DesktopCommandSessions(before: before, archived: true),
+      );
+      if (!mounted) return;
+      if (reply is DesktopReplySessions) {
+        setState(() {
+          _archivedSessions = [..._archivedSessions, ...reply.sessions];
+          _restoreSessions(reply.sessions);
+          _nextArchivedBefore = reply.nextBefore;
+        });
+      }
+    } on Object {
+      // Keep current archived list.
+    } finally {
+      if (mounted) setState(() => _loadingMoreArchived = false);
+    }
+  }
+
+  Future<void> _renameSession(ChatSession s, String title) async {
+    final trimmed = title.trim();
+    if (trimmed.isEmpty || trimmed == s.label) return;
+    try {
+      await _exec(
+        DesktopCommandRenameSession(sessionId: s.sessionId, title: trimmed),
+      );
+      if (!mounted) return;
+      await _refreshSessionCatalog();
+      _showNotice('已重命名为「$trimmed」');
+    } on BackendErrorRejected catch (e) {
+      if (mounted) setState(() => _sendError = e.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '重命名失败，请检查 Daemon 连接');
+    }
+  }
+
+  Future<void> _pinSession(ChatSession s, bool pinned) async {
+    try {
+      await _exec(
+        DesktopCommandPinSession(sessionId: s.sessionId, pinned: pinned),
+      );
+      if (!mounted) return;
+      await _refreshSessionCatalog();
+      _showNotice(pinned ? '已置顶「${s.label}」' : '已取消置顶「${s.label}」');
+    } on BackendErrorRejected catch (e) {
+      if (mounted) setState(() => _sendError = e.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '更新置顶状态失败');
+    }
+  }
+
+  Future<void> _archiveSession(ChatSession s, bool archived) async {
+    try {
+      await _exec(
+        DesktopCommandArchiveSession(
+          sessionId: s.sessionId,
+          archived: archived,
+        ),
+      );
+      if (!mounted) return;
+      if (archived && _selectedSessionId == s.sessionId && !_archivedExpanded) {
+        setState(() => _showSession(null));
+      }
+      await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      _showNotice(archived ? '已归档「${s.label}」' : '已恢复「${s.label}」');
+    } on BackendErrorRejected catch (e) {
+      if (mounted) setState(() => _sendError = e.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = archived ? '归档会话失败' : '恢复会话失败');
+    }
+  }
+
+  Future<void> _exportSession(ChatSession s, ExportFormat format) async {
+    try {
+      final first = await _exec(
+        DesktopCommandExportSession(sessionId: s.sessionId, format: format),
+      );
+      if (first is! DesktopReplyExported) {
+        throw const FormatException('Unexpected export reply');
+      }
+      final buffer = StringBuffer(first.content);
+      var nextAfter = first.nextAfter;
+      final through = first.through;
+      var pages = 0;
+      while (nextAfter != null && pages < 512) {
+        pages++;
+        final page = await _exec(
+          DesktopCommandContinueExport(
+            sessionId: s.sessionId,
+            format: format,
+            after: nextAfter,
+            through: through,
+          ),
+        );
+        if (page is! DesktopReplyExported) break;
+        buffer.write(page.content);
+        if (page.nextAfter == nextAfter) break;
+        nextAfter = page.nextAfter;
+      }
+      final text = buffer.toString();
+      await Clipboard.setData(ClipboardData(text: text));
+      if (!mounted) return;
+      final kind = format == ExportFormat.markdown ? 'Markdown' : 'JSON';
+      _showNotice('已复制 $kind 导出到剪贴板（${text.length} 字符）');
+    } on BackendErrorRejected catch (e) {
+      if (mounted) setState(() => _sendError = e.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '导出会话失败，运行中会话需等待结束后导出');
+    }
+  }
+
+  Future<void> _deleteSessionNow(ChatSession target) async {
+    try {
+      await _exec(DesktopCommandDeleteSession(sessionId: target.sessionId));
+      if (!mounted) return;
+      final ctrl = _controllers.remove(target.sessionId);
+      ctrl?.reviewRevision.removeListener(_onControllerReviewChanged);
+      ctrl?.dispose();
+      _recentIds.remove(target.sessionId);
+      _drafts.remove(target.sessionId);
+      _draftImages.remove(target.sessionId);
+      _draftQuotes.remove(target.sessionId);
+      _selectionErrors.remove(target.sessionId);
+      _plannerSessions.remove(target.sessionId);
+      if (_selectedSessionId == target.sessionId) {
+        setState(() => _showSession(null));
+      }
+      await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      _showNotice('已删除会话「${target.label}」');
+    } on BackendErrorRejected catch (e) {
+      if (mounted) setState(() => _sendError = e.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '删除会话失败，运行中或待审批会话不可删除');
+    }
+  }
+
+  Future<void> _removeWorkspaceNow(Workspace target) async {
+    try {
+      await _exec(
+        DesktopCommandRemoveWorkspace(workspaceId: target.workspaceId),
+      );
+      if (!mounted) return;
+      _branches.remove(target.workspaceId);
+      _directWorkspaces.remove(target.workspaceId);
+      await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      _showNotice('已解绑工作区「${target.name}」（本地目录已保留）');
+    } on BackendErrorRejected catch (e) {
+      if (mounted) setState(() => _sendError = e.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '解绑工作区失败，请先停止该工作区下运行中的任务');
+    }
+  }
+
+  void _beginTopTitleRename(ChatSession meta) {
+    setState(() {
+      _renamingTopTitle = true;
+      _topTitleCtrl.text = meta.label;
+      _topTitleCtrl.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: meta.label.length,
+      );
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _renamingTopTitle) _topTitleFocus.requestFocus();
+    });
+  }
+
+  void _commitTopTitleRename(ChatSession meta) {
+    final next = _topTitleCtrl.text.trim();
+    setState(() => _renamingTopTitle = false);
+    if (next.isEmpty || next == meta.label) return;
+    unawaited(_renameSession(meta, next));
+  }
+
+  Future<void> _addWorkspace() async {
+    try {
+      final path = widget.pickWorkspace != null
+          ? await widget.pickWorkspace!()
+          : await _windowChannel.invokeMethod<String>('pickWorkspace');
+      if (path == null || path.trim().isEmpty || !mounted) return;
+      final reply = await _exec(
+        DesktopCommandAddWorkspace(rootPath: path.trim()),
+      );
+      if (!mounted) return;
+      if (reply is DesktopReplyWorkspaceAdded) {
+        final ws = reply.workspace;
+        setState(() {
+          final exists = _workspaces.any(
+            (w) => w.workspaceId == ws.workspaceId,
+          );
+          if (!exists) _workspaces = [..._workspaces, ws];
+          if (_selectedSessionId == null) _chooseWorkspace(ws);
+        });
+        unawaited(_refreshBranch(ws.workspaceId));
+      }
+    } on BackendErrorRejected catch (e) {
+      if (mounted) setState(() => _sendError = e.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '添加工作区失败');
+    }
+  }
+
+  void _chooseWorkspace(Workspace? ws) {
+    if (_draftWorkspace?.workspaceId != ws?.workspaceId) _draftCli = false;
+    _draftWorkspace = ws;
+  }
+
+  void _togglePlanner(bool on) {
+    if (_changing || _sendingHere) return;
+    if (on && _activeCli && _activeModel == null) {
+      setState(() => _sendError = '请先选择执行模型');
+      return;
+    }
+    final meta = _activeMeta;
+    if (meta != null) {
+      unawaited(
+        _confirmSelection(
+          meta,
+          model: on && _activeCli && _settings.routing.executor == null
+              ? _activeModel
+              : null,
+          planner: on,
+        ),
+      );
+      return;
+    }
+    setState(() {
+      if (on) _draftCli = false;
+      _setPlanner(null, on);
+    });
+  }
+
+  void _restoreSessions(Iterable<ChatSession> sessions) {
+    final available = _settings.resolveModel(_settings.routing.planner) != null;
+    if (!available) _plannerSessions.clear();
+    for (final session in sessions) {
+      if (session.sessionId == _selectedSessionId) _activeMeta = session;
+      if (available) {
+        _setPlanner(
+          session.sessionId,
+          session.planner == true && session.cli != true,
+        );
+      }
+    }
+  }
+
+  void _setPlanner(String? id, bool on) {
+    if (on) {
+      _plannerSessions.add(id);
+    } else {
+      _plannerSessions.remove(id);
+    }
+  }
+
+  void _selectionNotice(String id, String? message) {
+    if (message == null) {
+      _selectionErrors.remove(id);
+    } else {
+      _selectionErrors[id] = message;
+    }
+    if (id == _selectedSessionId) _sendError = message;
+  }
+
+  Future<void> _reconnect(String id) async {
+    if (!mounted) return;
+    _needsSync.add(id);
+    await _resync(id);
+  }
+
+  Future<void> _resync(String id) async {
+    if (!_selecting.add(id)) return;
+    setState(() {});
+    try {
+      int? before;
+      final archived = _metaFor(id)?.archived == true;
+      final visited = <int>{};
+      while (mounted) {
+        final reply = await _exec(
+          DesktopCommandSessions(
+            before: before,
+            archived: archived ? true : null,
+          ),
+        );
+        if (!mounted) return;
+        if (reply is! DesktopReplySessions) throw const FormatException();
+        final meta = reply.sessions.where((s) => s.sessionId == id).firstOrNull;
+        if (meta != null) {
+          _workspaces = reply.workspaces ?? const [];
+          _settings = reply.settings;
+          _replaceSessionMeta(meta);
+          _needsSync.remove(id);
+          _selectionNotice(id, null);
+          return;
+        }
+        final next = reply.nextBefore;
+        if (next == null || next == 0 || !visited.add(next)) {
+          throw const FormatException('Missing session');
+        }
+        before = next;
+      }
+    } on Object {
+      if (mounted) _selectionNotice(id, '会话引擎待确认，请重新同步后发送');
+    } finally {
+      if (mounted) setState(() => _selecting.remove(id));
+    }
+  }
+
+  /// A null model selects the registered CLI. The menu always reflects the
+  /// last confirmed selection, including while a control reply is in flight.
+  Future<void> _select(ModelRef? model) async {
+    if (_changing || _sendingHere || (model == null && !_canUseCli)) return;
+    // EffortPicker and the model menu share this callback.
+    final current = _activeModel;
+    final keepPlanner =
+        _orchestrating &&
+        model != null &&
+        model.providerId == current?.providerId &&
+        model.modelId == current?.modelId;
+    final meta = _activeMeta;
+    if (meta == null) {
+      setState(() {
+        _draftCli = model == null;
+        if (model != null) _draftModel = model;
+        _setPlanner(null, keepPlanner);
+      });
+      return;
+    }
+    await _confirmSelection(
+      meta,
+      model: model,
+      cli: model == null,
+      planner: _orchestrating && !keepPlanner && model != null ? false : null,
+    );
+  }
+
+  Future<bool> _confirmSelection(
+    ChatSession meta, {
+    ModelRef? model,
+    bool cli = false,
+    bool? planner,
+  }) async {
+    final id = meta.sessionId;
+    if (!_selecting.add(id)) return false;
+    setState(() => _selectionNotice(id, null));
+    Future<void> accept(DesktopCommand command) async {
+      if (await _exec(command) is! DesktopReplyAccepted) {
+        throw const FormatException();
+      }
+    }
+
+    try {
+      if (cli) {
+        await accept(DesktopCommandSelectCli(sessionId: id));
+      } else {
+        if (model != null) {
+          await accept(DesktopCommandSelectModel(sessionId: id, model: model));
+          if (!mounted) return false;
+          _updateSelection(meta, model, _plannerSessions.contains(id));
+        }
+        if (planner != null) {
+          await accept(
+            DesktopCommandSelectPlanner(sessionId: id, enabled: planner),
+          );
+        }
+      }
+      if (!mounted) return false;
+      if (cli || planner != null) {
+        _updateSelection(
+          meta,
+          cli ? null : model ?? meta.model,
+          planner == true,
+          cli: cli,
+        );
+      }
+      return !_needsSync.contains(id);
+    } on BackendErrorRejected catch (error) {
+      if (mounted) _selectionNotice(id, error.reason);
+      return false;
+    } on Object {
+      _needsSync.add(id);
+      return false;
+    } finally {
+      _selecting.remove(id);
+      if (mounted) {
+        setState(() {});
+        if (_needsSync.contains(id)) {
+          await _resync(id);
+          if (mounted && !_needsSync.contains(id)) {
+            setState(() => _selectionNotice(id, '切换确认丢失，已同步会话。请核对当前引擎后发送。'));
+          }
+        }
+      }
+    }
+  }
+
+  void _updateSelection(
+    ChatSession meta,
+    ModelRef? model,
+    bool planner, {
+    bool cli = false,
+  }) {
+    final id = meta.sessionId;
+    final current = _metaFor(id) ?? meta;
+    _replaceSessionMeta(
+      ChatSession(
+        sessionId: id,
+        label: current.label,
+        after: current.after,
+        workspaceId: current.workspaceId,
+        model: model,
+        cli: cli,
+        planner: planner,
+        mode: current.mode,
+        pinned: current.pinned,
+        archived: current.archived,
+      ),
+    );
+  }
+
+  void _replaceSessionMeta(ChatSession updated) {
+    _restoreSessions([updated]);
+    List<ChatSession> replace(List<ChatSession> sessions) => [
+      for (final s in sessions)
+        if (s.sessionId == updated.sessionId) updated else s,
+    ];
+    if (updated.archived == true) {
+      _archivedSessions = replace(_archivedSessions);
+    } else {
+      _sessions = replace(_sessions);
+    }
+  }
+
+  void _persistWidths() {
+    unawaited(
+      _exec(
+        DesktopCommandSetWidths(
+          leftWidth: _leftWidth.round(),
+          rightWidth: _rightWidth.round(),
+        ),
+      ).catchError((Object _) => const DesktopReplyAccepted()),
+    );
+  }
+
+  Future<void> _send() async {
+    final text = _composerCtrl.text;
+    final prompt = text.trim();
+    if (prompt.isEmpty ||
+        _sendingHere ||
+        _changing ||
+        _needsSync.contains(_selectedSessionId) ||
+        _activeController?.generating.value != null ||
+        isComposingText(_composerCtrl.value)) {
+      return;
+    }
+    final cli = _activeCli;
+    if (cli && !_canUseCli) {
+      setState(() => _sendError = '此项目没有已登记的只读 CLI，请重新选择引擎');
+      return;
+    }
+    final planner = !cli && _orchestrating;
+    final model = _activeModel;
+    var id = _selectedSessionId;
+    setState(() {
+      _sending.add(id);
+      _selectionErrors.remove(id);
+      _sendError = null;
+    });
+    try {
+      if (id == null) {
+        final workspace = _draftWorkspace?.workspaceId;
+        final created = await _exec(
+          DesktopCommandCreate(workspaceId: workspace),
+        );
+        if (!mounted) return;
+        if (created is! DesktopReplyCreated ||
+            created.session.workspaceId != workspace) {
+          throw const FormatException('Unexpected create reply');
+        }
+        final meta = created.session;
+        id = meta.sessionId;
+        setState(() {
+          _sessions = [meta, ..._sessions];
+          _sending.remove(null);
+          _sending.add(id);
+          _draftCli = false;
+          _plannerSessions.remove(null);
+          if (_selectedSessionId == null) {
+            _activeMeta = meta;
+          } else if (_drafts.remove(null) case final draft?) {
+            _drafts[id] = draft;
+          }
+          if (_draftImages.remove(null) case final imgs?) {
+            _draftImages[id] = imgs;
+          }
+          if (_draftQuotes.remove(null) case final qs?) {
+            _draftQuotes[id] = qs;
+          }
+        });
+        _ensureController(meta);
+        if (cli || model != null || planner) {
+          final confirmed = await _confirmSelection(
+            meta,
+            cli: cli,
+            model: cli ? null : model,
+            planner: planner ? true : null,
+          );
+          if (!mounted || !confirmed) return;
+        }
+      }
+      final turnId =
+          't-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
+      final images = !cli
+          ? List<PendingImage>.of(_draftImages[id] ?? const [])
+          : const <PendingImage>[];
+      final quotes = List<PendingQuote>.of(_draftQuotes[id] ?? const []);
+      final effectivePrompt = quotes.isEmpty
+          ? prompt
+          : '${[for (final q in quotes) q.isFile ? '[针对文件 ${q.text}]' : '[引用]\n${q.text}'].join('\n\n')}\n\n$prompt';
+      final sendMode =
+          (!cli && _activeWorkspace != null && _activeMeta?.mode == null)
+          ? _approvalMode
+          : null;
+      final uploadedIds = <String>[];
+      final DesktopReply reply;
+      if (cli) {
+        reply = await _exec(
+          DesktopCommandSendCli(
+            sessionId: id,
+            turnId: turnId,
+            prompt: effectivePrompt,
+          ),
+        );
+      } else if (images.isEmpty) {
+        reply = await _exec(
+          DesktopCommandSend(
+            sessionId: id,
+            turnId: turnId,
+            mode: sendMode,
+            role: planner ? ModelRole.planner : ModelRole.executor,
+            prompt: effectivePrompt,
+          ),
+        );
+      } else {
+        try {
+          const chunkBytes = 180 * 1024;
+          for (final img in images) {
+            var offset = 0;
+            final total = img.bytes.length;
+            while (offset < total) {
+              final end = math.min(offset + chunkBytes, total);
+              final chunk = img.bytes.sublist(offset, end);
+              final prog = await _exec(
+                DesktopCommandUploadImage(
+                  sessionId: id,
+                  turnId: turnId,
+                  imageId: img.id,
+                  mimeType: img.mimeType,
+                  offset: offset,
+                  totalBytes: total,
+                  dataBase64: base64Encode(chunk),
+                ),
+              );
+              if (prog is! DesktopReplyImageProgress ||
+                  prog.nextOffset <= offset ||
+                  prog.nextOffset > total) {
+                throw const FormatException('Unexpected image upload progress');
+              }
+              offset = prog.nextOffset;
+            }
+            uploadedIds.add(img.id);
+          }
+          reply = await _exec(
+            DesktopCommandSendWithImages(
+              sessionId: id,
+              turnId: turnId,
+              mode: sendMode,
+              role: planner ? ModelRole.planner : ModelRole.executor,
+              prompt: effectivePrompt,
+              imageIds: uploadedIds,
+            ),
+          );
+        } on Object {
+          for (final uploadedId in uploadedIds) {
+            unawaited(
+              _exec(
+                DesktopCommandDropImage(
+                  sessionId: id,
+                  turnId: turnId,
+                  imageId: uploadedId,
+                ),
+              ).catchError((Object _) => const DesktopReplyAccepted()),
+            );
+          }
+          rethrow;
+        }
+      }
+      if (!mounted) return;
+      if (reply is! DesktopReplyAccepted) throw const FormatException();
+      if (_selectedSessionId == id) {
+        if (_composerCtrl.text == text) _composerCtrl.clear();
+        if (images.isNotEmpty || quotes.isNotEmpty) {
+          setState(() {
+            _draftImages.remove(id);
+            _draftQuotes.remove(id);
+          });
+        }
+      } else {
+        if (_drafts[id]?.text == text) _drafts.remove(id);
+        if (images.isNotEmpty) _draftImages.remove(id);
+        if (quotes.isNotEmpty) _draftQuotes.remove(id);
+      }
+    } on BackendErrorRejected catch (error) {
+      if (mounted && _selectedSessionId == id) {
+        setState(() => _sendError = error.reason);
+      }
+    } on Object {
+      if (mounted && _selectedSessionId == id) {
+        setState(() => _sendError = '未收到发送确认，请核对会话记录。草稿已保留。');
+      }
+    } finally {
+      if (mounted) setState(() => _sending.remove(id));
+    }
+  }
+
+  Future<void> _stopActive() async {
+    final ctrl = _activeController;
+    final task = ctrl?.generating.value;
+    if (ctrl == null || task == null) return;
+    try {
+      await ctrl.cancel(task);
+    } on Object {
+      if (mounted &&
+          _activeController == ctrl &&
+          ctrl.generating.value == task) {
+        setState(() => _sendError = '未确认停止，请核对任务状态或再次停止');
+      }
+    }
+  }
+
+  KeyEventResult _handleGlobalShortcut(FocusNode _, KeyEvent event) {
+    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    if (isComposingText(_composerCtrl.value) ||
+        isComposingText(_searchCtrl.value)) {
+      return KeyEventResult.ignored;
+    }
+    final hw = HardwareKeyboard.instance;
+    if (event.logicalKey == LogicalKeyboardKey.escape) {
+      if (_showSearchPalette) {
+        _closeSearchPalette();
+        return KeyEventResult.handled;
+      }
+      if (_renamingTopTitle) {
+        setState(() => _renamingTopTitle = false);
+        return KeyEventResult.handled;
+      }
+      if (_confirmingQuit) {
+        setState(() => _confirmingQuit = false);
+        return KeyEventResult.handled;
+      }
+      final activeChoice = _activeChoiceFor(_activeController);
+      if (activeChoice != null && _composerCtrl.text.isEmpty) {
+        setState(() => _dismissedChoices.add(activeChoice.key));
+        return KeyEventResult.handled;
+      }
+    }
+    if (const SingleActivator(
+      LogicalKeyboardKey.keyN,
+      control: true,
+    ).accepts(event, hw)) {
+      if (_showSettings) _closeSettings();
+      _newSession();
+      return KeyEventResult.handled;
+    }
+    if (const SingleActivator(
+      LogicalKeyboardKey.keyK,
+      control: true,
+    ).accepts(event, hw)) {
+      if (_showSettings) _closeSettings();
+      if (_showSearchPalette) {
+        _closeSearchPalette();
+      } else {
+        _openSearchPalette();
+      }
+      return KeyEventResult.handled;
+    }
+    if (const SingleActivator(
+      LogicalKeyboardKey.keyB,
+      control: true,
+      alt: true,
+    ).accepts(event, hw)) {
+      _setRightOpen(!_rightOpen);
+      return KeyEventResult.handled;
+    }
+    if (const SingleActivator(
+      LogicalKeyboardKey.keyB,
+      control: true,
+    ).accepts(event, hw)) {
+      _setLeftOpen(!_leftOpen);
+      return KeyEventResult.handled;
+    }
+    if (const SingleActivator(
+      LogicalKeyboardKey.comma,
+      control: true,
+    ).accepts(event, hw)) {
+      if (_showSettings) {
+        _closeSettings();
+      } else {
+        _openSettings();
+      }
+      return KeyEventResult.handled;
+    }
+    for (var i = 0; i < math.min(9, _sessions.length); i++) {
+      final key = LogicalKeyboardKey(LogicalKeyboardKey.digit1.keyId + i);
+      if (SingleActivator(key, control: true).accepts(event, hw)) {
+        if (_showSettings) _closeSettings();
+        _selectSession(_sessions[i]);
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final activeCtrl = _activeController;
+    final activeWs = _activeWorkspace;
+    final activeBranch = activeWs == null
+        ? null
+        : _branches[activeWs.workspaceId];
+    final pendingIds = {
+      for (final entry in _controllers.entries)
+        if (entry.value.pendingCount > 0) entry.key,
+    };
+    final runningIds = {
+      for (final entry in _controllers.entries)
+        if (entry.value.generating.value != null) entry.key,
+    };
+
+    return Focus(
+      canRequestFocus: false,
+      onKeyEvent: _handleGlobalShortcut,
+      child: Scaffold(
+        backgroundColor: p.bg,
+        body: DefaultTextStyle(
+          style: FlintText.body.copyWith(color: p.fg),
+          child: Stack(
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  AnimatedBuilder(
+                    animation: _leftDrawer,
+                    builder: (context, child) {
+                      final t = _leftDrawer.value.clamp(0.0, 1.0);
+                      if (t <= 0.001 && !_leftOpen) {
+                        return const SizedBox.shrink();
+                      }
+                      return ClipRect(
+                        child: SizedBox(
+                          width: snapToPixel(context, _leftWidth * t),
+                          child: OverflowBox(
+                            alignment: Alignment.centerRight,
+                            minWidth: _leftWidth,
+                            maxWidth: _leftWidth,
+                            child: child,
+                          ),
+                        ),
+                      );
+                    },
+                    child: RepaintBoundary(
+                      child: FlintSidebar(
+                        workspaces: _workspaces,
+                        sessions: _sessions,
+                        archivedSessions: _archivedSessions,
+                        archivedExpanded: _archivedExpanded,
+                        loadingArchived: _loadingArchived,
+                        hasMoreArchived: _nextArchivedBefore != null,
+                        loadingMoreArchived: _loadingMoreArchived,
+                        selectedSessionId: _selectedSessionId,
+                        pendingSessionIds: pendingIds,
+                        runningSessionIds: runningIds,
+                        searchController: _searchCtrl,
+                        searchFocus: _searchFocus,
+                        hasMoreSessions: _nextSessionsBefore != null,
+                        loadingMore: _loadingMoreSessions,
+                        dark: widget.dark,
+                        onNewSession: _newSession,
+                        onNewSessionForWorkspace: (w) =>
+                            _newSession(workspace: w),
+                        onSelectSession: _selectSession,
+                        onAddWorkspace: () => unawaited(_addWorkspace()),
+                        onLoadMore: () => unawaited(_loadMoreSessions()),
+                        onToggleArchived: () => unawaited(_toggleArchived()),
+                        onLoadMoreArchived: () =>
+                            unawaited(_loadMoreArchived()),
+                        onRenameSession: _renameSession,
+                        onPinSession: (s, pinned) =>
+                            unawaited(_pinSession(s, pinned)),
+                        onArchiveSession: (s, archived) =>
+                            unawaited(_archiveSession(s, archived)),
+                        onExportSession: (s, format) =>
+                            unawaited(_exportSession(s, format)),
+                        onRequestDeleteSession: (s) =>
+                            unawaited(_deleteSessionNow(s)),
+                        onRequestRemoveWorkspace: (w) =>
+                            unawaited(_removeWorkspaceNow(w)),
+                        onOpenSettings: _openSettings,
+                        onToggleTheme: widget.onToggleTheme,
+                      ),
+                    ),
+                  ),
+                  if (_leftOpen)
+                    _ResizeHandle(
+                      onDelta: (dx) => setState(
+                        () => _leftWidth = (_leftWidth + dx).clamp(
+                          _minLeft,
+                          _maxLeft,
+                        ),
+                      ),
+                      onEnd: _persistWidths,
+                    ),
+                  Expanded(
+                    child: RepaintBoundary(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _buildTopBar(p, activeCtrl, activeWs),
+                          FlintAccordion(
+                            expanded:
+                                !_connected &&
+                                !_connecting &&
+                                _statusMessage != null,
+                            child: _buildOfflineBanner(
+                              p,
+                              _statusMessage ?? _lastStatusMessage ?? '',
+                            ),
+                          ),
+                          FlintAccordion(
+                            expanded: _sendError != null,
+                            child: _buildSendErrorBanner(
+                              p,
+                              _sendError ?? _lastSendError ?? '',
+                            ),
+                          ),
+                          FlintAccordion(
+                            expanded: _confirmingQuit,
+                            child: _buildQuitConfirmBanner(p),
+                          ),
+                          FlintAccordion(
+                            expanded: _notice != null,
+                            child: _buildNoticeBanner(
+                              p,
+                              _notice ?? _lastNotice,
+                            ),
+                          ),
+                          Expanded(
+                            child: Stack(
+                              children: [
+                                Positioned.fill(
+                                  child: _buildMainStage(
+                                    p,
+                                    activeCtrl,
+                                    activeWs,
+                                  ),
+                                ),
+                                if (activeCtrl != null &&
+                                    !(_rightOpen && _inspectorTab == 0))
+                                  Positioned(
+                                    top: 10,
+                                    right: 20,
+                                    child: _FloatingTaskCard(
+                                      session: activeCtrl,
+                                      onOpenPlan: () {
+                                        setState(() => _focusChangePath = null);
+                                        _setRightOpen(true, tab: 0);
+                                      },
+                                    ),
+                                  ),
+                                Positioned(
+                                  left: 0,
+                                  right: 0,
+                                  bottom: 0,
+                                  child: _buildFloatingComposer(
+                                    p,
+                                    activeCtrl,
+                                    activeWs,
+                                    activeBranch,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (_rightOpen)
+                    _ResizeHandle(
+                      onDelta: (dx) => setState(
+                        () => _rightWidth = (_rightWidth - dx).clamp(
+                          _minRight,
+                          _maxRight,
+                        ),
+                      ),
+                      onEnd: _persistWidths,
+                    ),
+                  AnimatedBuilder(
+                    animation: _rightDrawer,
+                    builder: (context, child) {
+                      final t = _rightDrawer.value.clamp(0.0, 1.0);
+                      if (t <= 0.001 && !_rightOpen) {
+                        return const SizedBox.shrink();
+                      }
+                      return ClipRect(
+                        child: SizedBox(
+                          width: snapToPixel(context, _rightWidth * t),
+                          child: OverflowBox(
+                            alignment: Alignment.centerLeft,
+                            minWidth: _rightWidth,
+                            maxWidth: _rightWidth,
+                            child: child,
+                          ),
+                        ),
+                      );
+                    },
+                    child: RepaintBoundary(
+                      child: FlintInspector(
+                        session: activeCtrl,
+                        workspace: activeWs,
+                        directWorkspace:
+                            activeWs != null &&
+                            _directWorkspaces[activeWs.workspaceId] == true,
+                        command: widget.command,
+                        onBranchChanged: activeWs == null
+                            ? null
+                            : () => unawaited(
+                                _refreshBranch(activeWs.workspaceId),
+                              ),
+                        onRequestFileChange: _attachFileQuote,
+                        openedFiles: _openedFiles,
+                        activeFileIndex: _activeFileIndex,
+                        onSelectFile: (i) =>
+                            setState(() => _activeFileIndex = i),
+                        onCloseFile: (i) => setState(() {
+                          if (i >= 0 && i < _openedFiles.length) {
+                            _openedFiles.removeAt(i);
+                            if (_activeFileIndex >= _openedFiles.length) {
+                              _activeFileIndex = math.max(
+                                0,
+                                _openedFiles.length - 1,
+                              );
+                            }
+                          }
+                        }),
+                        focusChangePath: _focusChangePath,
+                        tab: _inspectorTab,
+                        visible: _rightOpen && !_showSettings,
+                        onTabChanged: (t) => setState(() {
+                          if (t != 1) _focusChangePath = null;
+                          _inspectorTab = t;
+                        }),
+                        onClose: () => _setRightOpen(false),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (_showSettings || _settingsAnim.value > 0.002)
+                Positioned.fill(
+                  child: AnimatedBuilder(
+                    animation: _settingsAnim,
+                    builder: (context, child) {
+                      final t = _settingsAnim.value.clamp(0.0, 1.0);
+                      return IgnorePointer(
+                        ignoring: !_showSettings,
+                        child: Transform.translate(
+                          offset: Offset(
+                            0,
+                            snapToPixel(context, 12.0 * (1.0 - t)),
+                          ),
+                          child: child,
+                        ),
+                      );
+                    },
+                    child: FadeTransition(
+                      opacity: _settingsOpacity,
+                      child: RepaintBoundary(
+                        child: FlintSettings(
+                          settings: _settings,
+                          dark: widget.dark,
+                          onToggleTheme: widget.onToggleTheme,
+                          hideToTray: _hideToTray,
+                          onToggleHideToTray: _toggleHideToTray,
+                          workspaces: _workspaces,
+                          reviewCommand: widget.command,
+                          onCommand: _exec,
+                          onSettingsUpdated: (next) {
+                            setState(() {
+                              _settings = next;
+                              if (next.resolveModel(next.routing.planner) ==
+                                  null) {
+                                _plannerSessions.clear();
+                              }
+                              if (next.resolveModel(_draftModel) == null) {
+                                _draftModel = _defaultModelFor(next);
+                              }
+                            });
+                          },
+                          onClose: _closeSettings,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (_showSearchPalette)
+                Positioned.fill(
+                  child: FlintSearchPalette(
+                    activeWorkspace: activeWs,
+                    commands: _quickPaletteCommands(),
+                    onSearch: _searchHistory,
+                    onSelectHit: _openSearchHit,
+                    onClose: _closeSearchPalette,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar(
+    FlintPalette p,
+    SessionController? activeCtrl,
+    Workspace? activeWs,
+  ) {
+    final activeMeta = _activeMeta;
+    final sessionTitle = activeMeta?.label ?? '新对话';
+    final wsName = activeWs?.name;
+    final pending = activeCtrl?.pendingCount ?? 0;
+    if (pending > 0) _lastPending = pending;
+
+    return SizedBox(
+      height: 48,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        child: Row(
+          spacing: 10,
+          children: [
+            FlintButton(
+              icon: FlintGlyph.sidebarLeft,
+              tooltip: _leftOpen ? '收起左侧栏 (Ctrl+B)' : '展开左侧栏 (Ctrl+B)',
+              height: 32,
+              iconSize: 16,
+              onPressed: () => _setLeftOpen(!_leftOpen),
+            ),
+            Expanded(
+              child: Row(
+                spacing: 6,
+                children: [
+                  if (wsName != null) ...[
+                    Text(
+                      wsName,
+                      style: FlintText.style(
+                        size: 13,
+                        weight: FontWeight.w500,
+                        color: p.muted,
+                      ),
+                    ),
+                    Text(
+                      '/',
+                      style: FlintText.style(
+                        size: 13,
+                        color: p.muted.withValues(alpha: 0.5),
+                      ),
+                    ),
+                  ],
+                  Flexible(
+                    child:
+                        _renamingTopTitle &&
+                            activeMeta != null &&
+                            activeMeta.archived != true
+                        ? ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 320),
+                            child: Container(
+                              height: 30,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              alignment: Alignment.centerLeft,
+                              decoration: BoxDecoration(
+                                color: p.surface,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: TextField(
+                                key: const ValueKey('top-title-editor'),
+                                controller: _topTitleCtrl,
+                                focusNode: _topTitleFocus,
+                                style: FlintText.style(
+                                  size: 14,
+                                  weight: FontWeight.w600,
+                                  color: p.fg,
+                                ),
+                                cursorColor: p.fg,
+                                decoration: const InputDecoration(
+                                  isDense: true,
+                                  border: InputBorder.none,
+                                  contentPadding: EdgeInsets.symmetric(
+                                    vertical: 4,
+                                  ),
+                                ),
+                                onSubmitted: (_) =>
+                                    _commitTopTitleRename(activeMeta),
+                                onTapOutside: (_) =>
+                                    _commitTopTitleRename(activeMeta),
+                              ),
+                            ),
+                          )
+                        : GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onDoubleTap:
+                                activeMeta != null &&
+                                    activeMeta.archived != true
+                                ? () => _beginTopTitleRename(activeMeta)
+                                : null,
+                            child: Tooltip(
+                              message:
+                                  activeMeta != null &&
+                                      activeMeta.archived != true
+                                  ? '双击重命名会话'
+                                  : '',
+                              waitDuration: const Duration(milliseconds: 600),
+                              child: Text(
+                                sessionTitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FlintText.style(
+                                  size: 14,
+                                  weight: FontWeight.w600,
+                                  color: p.fg,
+                                ),
+                              ),
+                            ),
+                          ),
+                  ),
+                  if (activeMeta?.archived == true)
+                    FlintButton(
+                      label: '已归档 · 恢复',
+                      tonal: true,
+                      height: 30,
+                      fontSize: 12.5,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      onPressed: () =>
+                          unawaited(_archiveSession(activeMeta!, false)),
+                    ),
+                ],
+              ),
+            ),
+            FlintPresence(
+              visible: pending > 0,
+              collapseWidth: true,
+              child: FlintButton(
+                icon: FlintGlyph.shield,
+                label: '${pending > 0 ? pending : _lastPending} 待审批',
+                danger: true,
+                height: 30,
+                fontSize: 12.5,
+                iconSize: 14,
+                onPressed: () => _setRightOpen(true, tab: 2),
+              ),
+            ),
+            // Global FTS5 search & quick commands trigger (Ctrl+K).
+            FlintButton(
+              key: const ValueKey('global-search-toggle'),
+              icon: FlintGlyph.search,
+              tooltip: '全局搜索与快捷命令 (Ctrl+K)',
+              selected: _showSearchPalette,
+              height: 32,
+              iconSize: 15,
+              onPressed: _openSearchPalette,
+            ),
+            // ONE single clean Inspector toggle button (opens & closes cleanly).
+            FlintButton(
+              key: const ValueKey('inspector-toggle'),
+              icon: FlintGlyph.sidebarRight,
+              tooltip: _rightOpen ? '关闭检查器 (Ctrl+Alt+B)' : '打开检查器 (Ctrl+Alt+B)',
+              selected: _rightOpen,
+              height: 32,
+              iconSize: 16,
+              onPressed: () => _setRightOpen(!_rightOpen),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOfflineBanner(FlintPalette p, String message) {
+    if (message.isNotEmpty) _lastStatusMessage = message;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 2, 20, 6),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                spacing: 10,
+                children: [
+                  Expanded(
+                    child: Text(
+                      message,
+                      style: FlintText.style(size: 13, color: p.muted),
+                    ),
+                  ),
+                  FlintButton(
+                    label: '重试连接',
+                    tonal: true,
+                    height: 30,
+                    fontSize: 12.5,
+                    onPressed: () => unawaited(_bootstrap()),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSendErrorBanner(FlintPalette p, String message) {
+    if (message.isNotEmpty) _lastSendError = message;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 2, 20, 6),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: p.dangerBg,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                spacing: 10,
+                children: [
+                  Expanded(
+                    child: Text(
+                      message,
+                      style: FlintText.style(size: 13, color: p.dangerFg),
+                    ),
+                  ),
+                  FlintButton(
+                    icon: FlintGlyph.close,
+                    tooltip: '关闭提示',
+                    height: 30,
+                    iconSize: 14,
+                    onPressed: () => setState(() {
+                      _selectionErrors.remove(_selectedSessionId);
+                      _sendError = null;
+                    }),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildQuitConfirmBanner(FlintPalette p) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 2, 20, 6),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: p.dangerBg,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                spacing: 8,
+                children: [
+                  Expanded(
+                    child: Text(
+                      _quitActiveTasks > 0
+                          ? '后台仍有 $_quitActiveTasks 个任务在运行或等待审批，完全退出将停止后台服务。'
+                          : '当前仍有任务在运行或等待审批，完全退出将停止后台服务。',
+                      style: FlintText.style(size: 13, color: p.dangerFg),
+                    ),
+                  ),
+                  FlintButton(
+                    label: '继续后台运行',
+                    tonal: true,
+                    height: 30,
+                    fontSize: 12.5,
+                    onPressed: () => setState(() => _confirmingQuit = false),
+                  ),
+                  FlintButton(
+                    label: '仍要完全退出',
+                    danger: true,
+                    height: 30,
+                    fontSize: 12.5,
+                    onPressed: () => unawaited(_forceQuitAll()),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNoticeBanner(FlintPalette p, String message) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 2, 20, 6),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                spacing: 10,
+                children: [
+                  Expanded(
+                    child: Text(
+                      message,
+                      style: FlintText.style(size: 13, color: p.fg),
+                    ),
+                  ),
+                  FlintButton(
+                    icon: FlintGlyph.close,
+                    tooltip: '关闭通知',
+                    height: 28,
+                    iconSize: 13.5,
+                    onPressed: () {
+                      _noticeTimer?.cancel();
+                      setState(() => _notice = null);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMainStage(
+    FlintPalette p,
+    SessionController? activeCtrl,
+    Workspace? activeWs,
+  ) {
+    final stageKey = activeCtrl?.feed.cursor.sessionId ?? 'welcome';
+    final Widget content;
+    if (activeCtrl == null) {
+      content = _FlintWelcome(
+        key: ValueKey(stageKey),
+        workspace: activeWs,
+        hasModels: _settings.availableModels.isNotEmpty,
+        onPrompt: (text) {
+          _composerCtrl.text = text;
+          _composerCtrl.selection = TextSelection.collapsed(
+            offset: text.length,
+          );
+          _composerFocus.requestFocus();
+        },
+        onOpenSettings: _openSettings,
+      );
+    } else {
+      content = ListenableBuilder(
+        key: ValueKey(stageKey),
+        listenable: activeCtrl,
+        builder: (context, _) {
+          if (activeCtrl.length == 0) {
+            if (activeCtrl.status == SessionStatus.connecting) {
+              return const SizedBox.expand();
+            }
+            return _FlintWelcome(
+              workspace: activeWs,
+              hasModels: _settings.availableModels.isNotEmpty,
+              onPrompt: (text) {
+                _composerCtrl.text = text;
+                _composerCtrl.selection = TextSelection.collapsed(
+                  offset: text.length,
+                );
+                _composerFocus.requestFocus();
+              },
+              onOpenSettings: _openSettings,
+            );
+          }
+          return FlintTranscript(
+            session: activeCtrl,
+            bottomPadding: 224,
+            onOpenInspector: () => _setRightOpen(true, tab: 2),
+            onOpenChanges: () {
+              setState(() => _focusChangePath = null);
+              _setRightOpen(true, tab: 1);
+            },
+            onOpenFilePreview: (preview) {
+              if (preview.isDiff && preview.path != null) {
+                setState(() => _focusChangePath = preview.path);
+                _setRightOpen(true, tab: 1);
+              } else {
+                setState(() {
+                  _focusChangePath = null;
+                  final existing = _openedFiles.indexWhere(
+                    (f) => f.title == preview.title && f.path == preview.path,
+                  );
+                  if (existing >= 0) {
+                    _openedFiles[existing] = preview;
+                    _activeFileIndex = existing;
+                  } else {
+                    if (_openedFiles.length >= 8) _openedFiles.removeAt(0);
+                    _openedFiles.add(preview);
+                    _activeFileIndex = _openedFiles.length - 1;
+                  }
+                });
+                _setRightOpen(true, tab: 5);
+              }
+            },
+            onQuoteSelection: _attachTextQuote,
+            onRetry: (prompt) {
+              _composerCtrl.text = prompt;
+              _composerCtrl.selection = TextSelection.collapsed(
+                offset: prompt.length,
+              );
+              unawaited(_send());
+            },
+          );
+        },
+      );
+    }
+    return FlintSlideSwitch(
+      direction: _switchDir,
+      axis: Axis.vertical,
+      distance: 8,
+      child: content,
+    );
+  }
+
+  ({String key, AiChoicePrompt prompt})? _activeChoiceFor(
+    SessionController? ctrl,
+  ) {
+    if (ctrl == null ||
+        ctrl.length == 0 ||
+        ctrl.generating.value != null ||
+        _sendingHere ||
+        ctrl.approval != null) {
+      return null;
+    }
+    final turn = ctrl[0];
+    final live = ctrl.activity(turn);
+    if (live != null && !live.terminal) return null;
+    final text = turn.assistantText.isNotEmpty
+        ? turn.assistantText
+        : (live?.text ?? '');
+    if (text.trim().isEmpty) return null;
+    final key = '${ctrl.feed.cursor.sessionId}:${turn.number}:${text.length}';
+    if (_dismissedChoices.contains(key)) return null;
+    if (_cachedChoiceKey != key) {
+      _cachedChoiceKey = key;
+      _cachedChoice = extractAiChoicePrompt(text);
+    }
+    final prompt = _cachedChoice;
+    if (prompt == null) return null;
+    return (key: key, prompt: prompt);
+  }
+
+  Widget _buildChoicePopupSlot(SessionController? activeCtrl) {
+    if (activeCtrl == null) return const SizedBox.shrink();
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        activeCtrl,
+        activeCtrl.generating,
+        activeCtrl.reviewRevision,
+        _composerCtrl,
+      ]),
+      builder: (context, _) {
+        final active = _activeChoiceFor(activeCtrl);
+        final visible = active != null && _composerCtrl.text.isEmpty;
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: FlintAccordion(
+                expanded: visible,
+                child: active == null
+                    ? const SizedBox.shrink()
+                    : FlintChoicePopupCard(
+                        choice: active.prompt,
+                        onSelect: (reply) {
+                          setState(() => _dismissedChoices.add(active.key));
+                          _composerCtrl.text = reply;
+                          _composerCtrl.selection = TextSelection.collapsed(
+                            offset: reply.length,
+                          );
+                          unawaited(_send());
+                        },
+                        onFill: (reply) {
+                          setState(() => _dismissedChoices.add(active.key));
+                          _composerCtrl.text = reply;
+                          _composerCtrl.selection = TextSelection.collapsed(
+                            offset: reply.length,
+                          );
+                          _composerFocus.requestFocus();
+                        },
+                        onDismiss: () =>
+                            setState(() => _dismissedChoices.add(active.key)),
+                      ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildFloatingComposer(
+    FlintPalette p,
+    SessionController? activeCtrl,
+    Workspace? activeWs,
+    String? activeBranch,
+  ) {
+    final busy = activeCtrl?.generating.value != null;
+    final needsSync = _needsSync.contains(_selectedSessionId);
+    final direct =
+        activeWs != null && _directWorkspaces[activeWs.workspaceId] == true;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          stops: const [0.0, 0.14, 1.0],
+          colors: [p.bg.withValues(alpha: 0.0), p.bg, p.bg],
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.only(top: 22),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildChoicePopupSlot(activeCtrl),
+            FlintComposer(
+              controller: _composerCtrl,
+              focusNode: _composerFocus,
+              settings: _settings,
+              workspaces: _workspaces,
+              selectedWorkspace: activeWs,
+              branch: activeBranch,
+              directWorkspace: direct,
+              selectedModel: _activeModel,
+              useCli: _activeCli,
+              orchestrating: _orchestrating,
+              canUseCli: _canUseCli,
+              syncing: _changing,
+              onResync: needsSync
+                  ? () => unawaited(_resync(_selectedSessionId!))
+                  : null,
+              busy: busy,
+              sending: _sendingHere,
+              session: activeCtrl,
+              onSend: () => unawaited(_send()),
+              onStop: busy ? _stopActive : null,
+              onSelectModel: (ref) => unawaited(_select(ref)),
+              onSelectCli: () => unawaited(_select(null)),
+              onToggleOrchestration: _togglePlanner,
+              onOpenSettings: _openSettings,
+              onSelectWorkspace: _activeMeta == null
+                  ? (ws) {
+                      setState(() => _chooseWorkspace(ws));
+                      if (ws != null) {
+                        unawaited(_refreshBranch(ws.workspaceId));
+                      }
+                      unawaited(_refreshPromptTemplates(ws?.workspaceId));
+                    }
+                  : null,
+              onAddWorkspace: _activeMeta == null
+                  ? () => unawaited(_addWorkspace())
+                  : null,
+              attachedImages: _draftImages[_selectedSessionId] ?? const [],
+              onPickImages: () => unawaited(_pickImages()),
+              onRemoveImage: _removeImage,
+              onPasteImage: _pasteClipboardImages,
+              attachedQuotes: _draftQuotes[_selectedSessionId] ?? const [],
+              onRemoveQuote: _removeQuote,
+              approvalMode: _approvalMode,
+              onSelectApprovalMode: (mode) =>
+                  setState(() => _approvalMode = mode),
+              promptTemplates: _promptTemplates,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _attachTextQuote(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return;
+    final oneLine = trimmed.replaceAll(RegExp(r'\s+'), ' ');
+    final label = oneLine.length > 36
+        ? '${oneLine.substring(0, 36)}…'
+        : oneLine;
+    final key = _selectedSessionId;
+    final current = List<PendingQuote>.of(_draftQuotes[key] ?? const []);
+    setState(() {
+      _draftQuotes[key] = [
+        ...current,
+        PendingQuote(id: 'q-${++_quoteSeq}', label: label, text: trimmed),
+      ];
+    });
+    _composerFocus.requestFocus();
+  }
+
+  void _attachFileQuote(String path) {
+    final clean = path.trim();
+    if (clean.isEmpty) return;
+    final parts = clean.split(RegExp(r'[/\\]'));
+    final label = parts.last.isNotEmpty ? parts.last : clean;
+    final key = _selectedSessionId;
+    final current = List<PendingQuote>.of(_draftQuotes[key] ?? const []);
+    setState(() {
+      _draftQuotes[key] = [
+        ...current,
+        PendingQuote(
+          id: 'q-${++_quoteSeq}',
+          label: label,
+          text: clean,
+          isFile: true,
+        ),
+      ];
+    });
+    _composerFocus.requestFocus();
+  }
+
+  void _removeQuote(String id) {
+    final key = _selectedSessionId;
+    final current = _draftQuotes[key];
+    if (current == null) return;
+    final next = current.where((q) => q.id != id).toList();
+    setState(() {
+      if (next.isEmpty) {
+        _draftQuotes.remove(key);
+      } else {
+        _draftQuotes[key] = next;
+      }
+    });
+  }
+
+  void _openSearchPalette() {
+    if (_showSearchPalette) return;
+    setState(() => _showSearchPalette = true);
+  }
+
+  void _closeSearchPalette() {
+    if (!_showSearchPalette) return;
+    setState(() => _showSearchPalette = false);
+    _composerFocus.requestFocus();
+  }
+
+  List<QuickPaletteCommand> _quickPaletteCommands() => [
+    QuickPaletteCommand(
+      id: 'new',
+      label: '新建会话',
+      shortcut: 'Ctrl+N',
+      icon: FlintGlyph.plus,
+      keywords: 'new chat session 新建 对话 会话',
+      onRun: _newSession,
+    ),
+    QuickPaletteCommand(
+      id: 'settings',
+      label: '打开设置',
+      shortcut: 'Ctrl+,',
+      icon: FlintGlyph.settings,
+      keywords: 'settings provider model api 设置 厂商 模型',
+      onRun: _openSettings,
+    ),
+    QuickPaletteCommand(
+      id: 'theme',
+      label: widget.dark ? '切换到亮色主题' : '切换到暗色主题',
+      shortcut: '',
+      icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
+      keywords: 'theme dark light 主题 亮色 暗色',
+      onRun: widget.onToggleTheme,
+    ),
+    QuickPaletteCommand(
+      id: 'sidebar',
+      label: _leftOpen ? '收起左侧栏' : '展开左侧栏',
+      shortcut: 'Ctrl+B',
+      icon: FlintGlyph.sidebarLeft,
+      keywords: 'sidebar left 左侧栏 侧边栏',
+      onRun: () => _setLeftOpen(!_leftOpen),
+    ),
+    QuickPaletteCommand(
+      id: 'inspector',
+      label: _rightOpen ? '关闭右侧检查器' : '打开右侧检查器',
+      shortcut: 'Ctrl+Alt+B',
+      icon: FlintGlyph.sidebarRight,
+      keywords: 'inspector diff terminal 右侧 检查器 终端',
+      onRun: () => _setRightOpen(!_rightOpen),
+    ),
+  ];
+
+  Future<List<SearchHit>> _searchHistory(String query, int? workspaceId) async {
+    final reply = await _exec(
+      DesktopCommandSearchHistory(
+        query: query,
+        workspaceId: workspaceId,
+        limit: 25,
+      ),
+    );
+    if (reply is DesktopReplySearchResults) {
+      return reply.results;
+    }
+    return const [];
+  }
+
+  void _openSearchHit(SearchHit hit) {
+    final existing = _metaFor(hit.sessionId);
+    if (existing != null) {
+      _selectSession(existing);
+      return;
+    }
+    final fallback = ChatSession(
+      sessionId: hit.sessionId,
+      label: hit.title,
+      after: WireU64('0'),
+    );
+    setState(() => _sessions = [fallback, ..._sessions]);
+    _selectSession(fallback);
+    if (_nextSessionsBefore != null && _settings.routing.planner != null) {
+      unawaited(_reconnect(hit.sessionId));
+    }
+  }
+
+  void _appendDraftImages(List<PendingImage> added) {
+    if (added.isEmpty || !mounted) return;
+    final key = _selectedSessionId;
+    final current = List<PendingImage>.of(_draftImages[key] ?? const []);
+    final remaining = kMaxVisionImagesPerTurn - current.length;
+    if (remaining <= 0) {
+      setState(() => _sendError = '单轮最多携带 $kMaxVisionImagesPerTurn 张图片');
+      return;
+    }
+    final accepted = added.take(remaining).toList();
+    setState(() {
+      _draftImages[key] = [...current, ...accepted];
+      if (added.length > remaining) {
+        _sendError = '已保留前 $kMaxVisionImagesPerTurn 张图片，超出部分已忽略';
+      }
+    });
+  }
+
+  void _removeImage(String imageId) {
+    final key = _selectedSessionId;
+    final current = _draftImages[key];
+    if (current == null) return;
+    final next = current.where((img) => img.id != imageId).toList();
+    setState(() {
+      if (next.isEmpty) {
+        _draftImages.remove(key);
+      } else {
+        _draftImages[key] = next;
+      }
+    });
+  }
+
+  Future<List<PendingImage>> _loadImageFiles(
+    List<String> paths, {
+    bool Function()? stillCurrent,
+  }) async {
+    final loaded = <PendingImage>[];
+    String? rejectReason;
+    for (final raw in paths) {
+      if (stillCurrent?.call() == false) return const [];
+      final Uint8List bytes;
+      try {
+        final file = await File(raw).open();
+        try {
+          final len = await file.length();
+          if (len > kMaxVisionImageBytes) {
+            rejectReason = '单张图片不能超过 10 MiB';
+            continue;
+          }
+          // Bound the read even if the file grows after the length check.
+          bytes = await file.read(len + 1);
+          if (bytes.length != len) {
+            rejectReason = '图片文件已更改，请重新选择';
+            continue;
+          }
+        } finally {
+          await file.close();
+        }
+      } on FileSystemException {
+        rejectReason = '无法读取图片文件';
+        continue;
+      }
+      final mime = detectImageMime(bytes);
+      if (mime == null) {
+        rejectReason = '仅支持 PNG / JPEG / WebP 图片格式';
+        continue;
+      }
+      final name = raw.split(RegExp(r'[/\\]')).last;
+      loaded.add(
+        PendingImage(
+          id: 'img-${++_imageSeq}-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}',
+          name: name,
+          mimeType: mime,
+          bytes: bytes,
+        ),
+      );
+    }
+    if ((loaded.isEmpty || stillCurrent != null) &&
+        rejectReason != null &&
+        mounted &&
+        (stillCurrent?.call() ?? true)) {
+      setState(() {
+        if (stillCurrent != null) _clipboardError = rejectReason;
+        _sendError = rejectReason;
+      });
+    }
+    return loaded;
+  }
+
+  Future<void> _pickImages() async {
+    if (_activeCli) return;
+    try {
+      if (widget.pickImages != null) {
+        final items = await widget.pickImages!();
+        _appendDraftImages(items);
+        return;
+      }
+      final paths = await _windowChannel.invokeListMethod<String>('pickImages');
+      if (paths == null || paths.isEmpty || !mounted) return;
+      final items = await _loadImageFiles(paths);
+      _appendDraftImages(items);
+    } on Object {
+      if (mounted) setState(() => _sendError = '选择图片失败');
+    }
+  }
+
+  String? _clipboardError;
+
+  Future<bool> _pasteClipboardImages() async {
+    if (_activeCli) return false;
+    final session = _selectedSessionId;
+    final workspace = _activeWorkspace?.workspaceId;
+    // Switching away and back can restore the same session ID and selection
+    // before the worker replies. Losing focus permanently cancels this paste.
+    var cancelled = false;
+    void trackFocus() {
+      if (!_composerFocus.hasFocus) cancelled = true;
+    }
+
+    bool current() =>
+        mounted &&
+        !cancelled &&
+        _composerFocus.hasFocus &&
+        session == _selectedSessionId &&
+        workspace == _activeWorkspace?.workspaceId &&
+        !_activeCli &&
+        !isComposingText(_composerCtrl.value);
+
+    bool reject(String message) {
+      if (current()) {
+        setState(() {
+          _clipboardError = message;
+          _sendError = message;
+        });
+      }
+      return true;
+    }
+
+    _composerFocus.addListener(trackFocus);
+    try {
+      final result = await _windowChannel.invokeMethod<Object?>(
+        'readClipboardImage',
+      );
+      if (!current()) return true;
+      // A retry can clear its own warning without hiding a send failure.
+      if (_clipboardError != null && _sendError == _clipboardError) {
+        setState(() => _sendError = null);
+      }
+      _clipboardError = null;
+      if (result == null) return false;
+      if (result is! Map<Object?, Object?>) return reject('剪贴板图片格式无效');
+      if (result.isEmpty) return false;
+      final rawPaths = result['paths'];
+      if (result['bytes'] == null &&
+          rawPaths is List<Object?> &&
+          rawPaths.isEmpty) {
+        return false;
+      }
+      if (_sendingHere || _changing) return reject('请稍后再粘贴图片');
+      final remaining =
+          kMaxVisionImagesPerTurn - (_draftImages[session]?.length ?? 0);
+      if (remaining <= 0) {
+        return reject('单轮最多携带 $kMaxVisionImagesPerTurn 张图片');
+      }
+      if (result['bytes'] case final Uint8List bytes) {
+        if (bytes.length > kMaxVisionImageBytes) {
+          return reject('剪贴板图片超过 10 MiB 上限');
+        }
+        final mime = detectImageMime(bytes);
+        if (mime == null) return reject('剪贴板图片格式无效');
+        _appendDraftImages([
+          PendingImage(
+            id: 'img-${++_imageSeq}-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}',
+            name: '剪贴板图片.png',
+            mimeType: mime,
+            bytes: bytes,
+          ),
+        ]);
+      } else if (rawPaths is List<Object?>) {
+        final paths = rawPaths
+            .whereType<String>()
+            .where((path) => path.isNotEmpty && !path.contains('\x00'))
+            .take(remaining)
+            .toList();
+        if (paths.isEmpty) return reject('剪贴板图片路径无效');
+        final items = await _loadImageFiles(paths, stillCurrent: current);
+        if (!current() || items.isEmpty) return true;
+        if (_sendingHere || _changing) return reject('请稍后再粘贴图片');
+        _appendDraftImages(items);
+        if (items.length == remaining &&
+            (rawPaths.length > remaining || result['truncated'] == true)) {
+          return reject('已保留前 $kMaxVisionImagesPerTurn 张图片，超出部分已忽略');
+        }
+      } else {
+        return reject('剪贴板图片格式无效');
+      }
+      return true;
+    } on MissingPluginException {
+      return !current();
+    } on PlatformException catch (error) {
+      return reject(switch (error.code) {
+        'clipboard_size' => '剪贴板图片超过 10 MiB 上限',
+        'clipboard_pixels' => '剪贴板图片分辨率过高',
+        'clipboard_invalid' => '剪贴板图片格式无效',
+        'clipboard_busy' => '剪贴板正忙，请稍后重试',
+        _ => '读取剪贴板图片失败，请重试',
+      });
+    } finally {
+      _composerFocus.removeListener(trackFocus);
+    }
+  }
+}
+
+/// Gesture-locked 0ms horizontal resize handle with persistent `resizeColumn`
+/// cursor and subtle active highlight.
+class _ResizeHandle extends StatefulWidget {
+  const _ResizeHandle({required this.onDelta, required this.onEnd});
+
+  final ValueChanged<double> onDelta;
+  final VoidCallback onEnd;
+
+  @override
+  State<_ResizeHandle> createState() => _ResizeHandleState();
+}
+
+class _ResizeHandleState extends State<_ResizeHandle> {
+  bool _hovered = false;
+  bool _dragging = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final active = _hovered || _dragging;
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeColumn,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onHorizontalDragStart: (_) => setState(() => _dragging = true),
+        onHorizontalDragUpdate: (d) => widget.onDelta(d.delta.dx),
+        onHorizontalDragEnd: (_) {
+          setState(() => _dragging = false);
+          widget.onEnd();
+        },
+        onHorizontalDragCancel: () {
+          setState(() => _dragging = false);
+          widget.onEnd();
+        },
+        child: SizedBox(
+          width: 6,
+          child: Center(
+            child: AnimatedContainer(
+              duration: FlintMotion.fast,
+              width: active ? 2 : 1,
+              color: active ? p.pressed : p.divider,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Spacious, borderless welcome stage for new / empty sessions.
+class _FlintWelcome extends StatelessWidget {
+  const _FlintWelcome({
+    super.key,
+    required this.workspace,
+    required this.hasModels,
+    required this.onPrompt,
+    required this.onOpenSettings,
+  });
+
+  final Workspace? workspace;
+  final bool hasModels;
+  final ValueChanged<String> onPrompt;
+  final VoidCallback onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    const cards = [
+      (
+        title: '梳理项目结构',
+        subtitle: '阅读关键模块与入口文件，快速建立全局上下文',
+        prompt: '帮我梳理当前项目的目录结构、核心模块边界与构建命令。',
+      ),
+      (
+        title: '定位并修复缺陷',
+        subtitle: '复现问题、给出最小改动并运行相关测试验证',
+        prompt: '帮我排查并修复下面这个问题，修改后请运行相关测试核验：',
+      ),
+      (
+        title: '审查近期代码变更',
+        subtitle: '检查风险点、边界条件、性能与测试覆盖情况',
+        prompt: '帮我审查当前工作区的最近改动，指出潜在 bug 与可优化之处。',
+      ),
+    ];
+
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(28, 28, 28, 180),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 48,
+                height: 48,
+                decoration: BoxDecoration(
+                  color: p.accentSurface,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                alignment: Alignment.center,
+                child: FlintIcon(FlintGlyph.logo, size: 22, color: p.accent),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                workspace != null ? '在 ${workspace!.name} 中开始工作' : '准备就绪',
+                textAlign: TextAlign.center,
+                style: FlintText.style(
+                  size: 22,
+                  weight: FontWeight.w600,
+                  color: p.fg,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                workspace != null
+                    ? workspace!.rootPath
+                    : '选择本地项目工作区即可直接分析代码、安全修改并按轮撤销。',
+                textAlign: TextAlign.center,
+                style: FlintText.style(size: 14, color: p.muted),
+              ),
+              const SizedBox(height: 24),
+              if (!hasModels)
+                FlintButton(
+                  icon: FlintGlyph.settings,
+                  label: '前往设置添加模型',
+                  primary: true,
+                  height: 36,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  onPressed: onOpenSettings,
+                )
+              else
+                LayoutBuilder(
+                  builder: (context, bounds) {
+                    final wide = bounds.maxWidth >= 560;
+                    if (!wide) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        spacing: 8,
+                        children: [
+                          for (final c in cards)
+                            _WelcomeCard(
+                              title: c.title,
+                              subtitle: c.subtitle,
+                              onTap: () => onPrompt(c.prompt),
+                            ),
+                        ],
+                      );
+                    }
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 10,
+                      children: [
+                        for (final c in cards)
+                          Expanded(
+                            child: _WelcomeCard(
+                              title: c.title,
+                              subtitle: c.subtitle,
+                              onTap: () => onPrompt(c.prompt),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WelcomeCard extends StatelessWidget {
+  const _WelcomeCard({
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return TextButton(
+      onPressed: onTap,
+      style: ButtonStyle(
+        animationDuration: FlintMotion.instant,
+        minimumSize: const WidgetStatePropertyAll(Size.zero),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        visualDensity: VisualDensity.standard,
+        textStyle: WidgetStatePropertyAll(DefaultTextStyle.of(context).style),
+        padding: const WidgetStatePropertyAll(EdgeInsets.all(14)),
+        shape: WidgetStatePropertyAll(
+          RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        ),
+        overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+        backgroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.pressed)) return p.active;
+          return states.contains(WidgetState.hovered)
+              ? p.accentSurface
+              : p.popover;
+        }),
+        side: const WidgetStatePropertyAll(BorderSide.none),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 6,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  style: FlintText.style(
+                    size: 14,
+                    weight: FontWeight.w600,
+                    color: p.fg,
+                  ),
+                ),
+              ),
+              FlintIcon(FlintGlyph.chevronRight, size: 14, color: p.accent),
+            ],
+          ),
+          Text(
+            subtitle,
+            style: FlintText.style(size: 13, color: p.muted, height: 1.5),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Compact floating top-right orchestrated task progress card so users can
+/// track live multi-step progress at a glance without scrolling up.
+class _FloatingTaskCard extends StatefulWidget {
+  const _FloatingTaskCard({required this.session, required this.onOpenPlan});
+
+  final SessionController session;
+  final VoidCallback onOpenPlan;
+
+  @override
+  State<_FloatingTaskCard> createState() => _FloatingTaskCardState();
+}
+
+class _FloatingTaskCardState extends State<_FloatingTaskCard> {
+  bool _expanded = false;
+  bool _hovered = false;
+  TurnActivity? _dismissed;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        widget.session,
+        widget.session.reviewRevision,
+      ]),
+      builder: (context, _) {
+        final live = widget.session.head;
+        final steps = live?.steps.values.toList(growable: false) ?? const [];
+        if (live == null || steps.isEmpty) return const SizedBox.shrink();
+
+        final done = steps.where((s) => s.state == StepState.completed).length;
+        final total = steps.length;
+        final allDone = done == total;
+        final hasFailure = steps.any((s) => s.state == StepState.failed);
+        final active =
+            !live.terminal &&
+            (live.state == TaskState.running ||
+                live.state == TaskState.planning ||
+                live.state == TaskState.verifying);
+        // Once all steps succeed and the turn finishes, clear the floating pill
+        // so it never lingers over the conversation.
+        if (live.terminal && allDone && !hasFailure) {
+          return const SizedBox.shrink();
+        }
+        if (identical(_dismissed, live) && !active) {
+          return const SizedBox.shrink();
+        }
+
+        final current = steps.firstWhere(
+          (s) => s.state == StepState.running,
+          orElse: () => steps.last,
+        );
+        final currentTitle = summarizePlanStep(current.description).title;
+
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: _expanded ? 310 : 244),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: p.popover,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  onEnter: (_) => setState(() => _hovered = true),
+                  onExit: (_) => setState(() => _hovered = false),
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => setState(() => _expanded = !_expanded),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _hovered ? p.popoverHover : null,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        spacing: 7,
+                        children: [
+                          if (active && !allDone)
+                            FlintSpinner(
+                              size: 13,
+                              strokeWidth: 1.6,
+                              color: p.fg,
+                              dashed: true,
+                            )
+                          else
+                            FlintIcon(
+                              hasFailure
+                                  ? FlintGlyph.close
+                                  : allDone
+                                  ? FlintGlyph.check
+                                  : FlintGlyph.plan,
+                              size: 13,
+                              color: hasFailure ? p.dangerFg : p.fg,
+                            ),
+                          Text(
+                            '$done/$total',
+                            style: FlintText.style(
+                              size: 12,
+                              weight: FontWeight.w600,
+                              color: p.fg,
+                              monospace: true,
+                            ),
+                          ),
+                          Expanded(
+                            child: Text(
+                              currentTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(size: 12, color: p.muted),
+                            ),
+                          ),
+                          AnimatedRotation(
+                            turns: _expanded ? 0.25 : 0.0,
+                            duration: FlintMotion.fast,
+                            curve: FlintMotion.easeOut,
+                            child: FlintIcon(
+                              FlintGlyph.chevronRight,
+                              size: 11,
+                              color: p.muted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                FlintAccordion(
+                  expanded: _expanded,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(11, 0, 11, 9),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 6,
+                      children: [
+                        ColoredBox(
+                          color: p.divider,
+                          child: const SizedBox(height: 1),
+                        ),
+                        for (final step in steps)
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            spacing: 7,
+                            children: [
+                              switch (step.state) {
+                                StepState.running => FlintSpinner(
+                                  size: 12,
+                                  strokeWidth: 1.5,
+                                  color: p.fg,
+                                ),
+                                StepState.completed => FlintIcon(
+                                  FlintGlyph.check,
+                                  size: 12,
+                                  color: p.fg,
+                                ),
+                                StepState.failed => FlintIcon(
+                                  FlintGlyph.close,
+                                  size: 12,
+                                  color: p.dangerFg,
+                                ),
+                                StepState.pending ||
+                                StepState.skipped => Container(
+                                  width: 10,
+                                  height: 10,
+                                  margin: const EdgeInsets.all(1),
+                                  decoration: BoxDecoration(
+                                    color: p.hover,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                              },
+                              Expanded(
+                                child: Text(
+                                  summarizePlanStep(step.description).title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FlintText.style(
+                                    size: 12,
+                                    weight: step.state == StepState.running
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                    color: step.state == StepState.failed
+                                        ? p.dangerFg
+                                        : step.state == StepState.running
+                                        ? p.fg
+                                        : p.muted,
+                                    height: 1.35,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          spacing: 6,
+                          children: [
+                            if (!active)
+                              FlintButton(
+                                label: '隐藏',
+                                height: 26,
+                                fontSize: 11.5,
+                                onPressed: () =>
+                                    setState(() => _dismissed = live),
+                              ),
+                            FlintButton(
+                              label: '查看详情',
+                              tonal: true,
+                              height: 26,
+                              fontSize: 11.5,
+                              onPressed: widget.onOpenPlan,
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}

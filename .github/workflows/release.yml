@@ -1,0 +1,190 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0-alpha)"
+        required: true
+        default: "0.1.0-alpha"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  FLUTTER_SUPPRESS_ANALYTICS: "true"
+  FLUTTER_VERSION: "3.50.4"
+  MSBUILDDISABLENODEREUSE: "1"
+
+jobs:
+  prepare:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ver="${{ inputs.version }}"
+            ver="${ver#v}"
+            tag="v${ver}"
+          else
+            tag="${GITHUB_REF_NAME}"
+            ver="${tag#v}"
+          fi
+          if [[ ! "$ver" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]; then
+            echo "Invalid version: $ver" >&2
+            exit 1
+          fi
+          pre="false"
+          if [[ "$ver" == *-* ]]; then
+            pre="true"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+
+  windows-x64:
+    name: Windows x64 (Portable ZIP + NSIS Installer)
+    needs: prepare
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Verify Rust & Flutter tests before packaging
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          Push-Location apps/desktop
+          flutter pub get --enforce-lockfile
+          dart format --output=none --set-exit-if-changed lib test
+          flutter analyze --no-pub
+          flutter test --no-pub -r compact
+          Pop-Location
+
+      - name: Build Windows portable archive
+        run: ./scripts/package-release.ps1 -Version "${{ needs.prepare.outputs.version }}"
+
+      - name: Build Windows per-user NSIS installer
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) {
+            choco install nsis --yes --no-progress
+          }
+          ./scripts/build-installer.ps1 -Version "${{ needs.prepare.outputs.version }}" -MakeNsisPath $compiler
+          ./scripts/build-installer.ps1 -Version "${{ needs.prepare.outputs.version }}" -ValidateOnly
+
+      - name: Export Windows checksum fragment
+        run: |
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $escaped = [Regex]::Escape("Flint-v$ver-windows-x64")
+          $top = Get-Content dist/SHA256SUMS.txt | Where-Object { $_ -match "  $escaped(\.zip|-setup\.exe)$" }
+          if ($top.Count -ne 2) { throw "Expected 2 top-level Windows release checksums, found $($top.Count)" }
+          [IO.File]::WriteAllLines("dist/SHA256SUMS-windows-x64.txt", [string[]]$top, [Text.UTF8Encoding]::new($false))
+          Get-Content "dist/SHA256SUMS-windows-x64.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/Flint-v${{ needs.prepare.outputs.version }}-windows-x64.zip
+            dist/Flint-v${{ needs.prepare.outputs.version }}-windows-x64-setup.exe
+            dist/SHA256SUMS-windows-x64.txt
+          if-no-files-found: error
+
+  unix-cli:
+    name: ${{ matrix.name }} (Headless Daemon + CLI)
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+            arch_label: linux-x86_64
+          - name: macOS arm64
+            os: macos-latest
+            arch_label: macos-arm64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Package headless daemon + CLI archive
+        run: |
+          chmod +x scripts/package-unix.sh scripts/install.sh
+          bash scripts/package-unix.sh --version "${{ needs.prepare.outputs.version }}"
+          cp dist/SHA256SUMS.txt "dist/SHA256SUMS-${{ matrix.arch_label }}.txt"
+          cat "dist/SHA256SUMS-${{ matrix.arch_label }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch_label }}
+          path: |
+            dist/Flint-v${{ needs.prepare.outputs.version }}-${{ matrix.arch_label }}-cli.tar.gz
+            dist/SHA256SUMS-${{ matrix.arch_label }}.txt
+          if-no-files-found: error
+
+  publish:
+    name: Merge SHA256SUMS and publish GitHub Release
+    needs: [prepare, windows-x64, unix-cli]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Assemble unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          cat SHA256SUMS-*.txt | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Flint ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ needs.prepare.outputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/Flint-v${{ needs.prepare.outputs.version }}-windows-x64-setup.exe
+            release-artifacts/Flint-v${{ needs.prepare.outputs.version }}-windows-x64.zip
+            release-artifacts/Flint-v${{ needs.prepare.outputs.version }}-linux-x86_64-cli.tar.gz
+            release-artifacts/Flint-v${{ needs.prepare.outputs.version }}-macos-arm64-cli.tar.gz
+            release-artifacts/SHA256SUMS.txt

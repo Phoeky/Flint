@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "zh-CN"
+early_access: false
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+  path_filters:
+    - "!apps/desktop/lib/generated/**"
+    - "!Cargo.lock"
+    - "!apps/desktop/pubspec.lock"
+    - "!dist/**"
+    - "!target/**"
+    - "!TMP/**"
+  path_instructions:
+    - path: "crates/protocol/**"
+      instructions: "Wire protocol is the single source of truth for Dart DTOs. Verify backwards compatibility for persisted fields, ensure deny_unknown_fields on control commands, and check that export_dart round-trip tests cover new variants."
+    - path: "crates/core/**"
+      instructions: "Strictly audit L1/L2/L3 permission boundaries, path traversal/symlink defenses, pre-write snapshot guarantees, decimal cost accounting (never fabricate unknown prices as 0), and credential redaction."
+    - path: "crates/daemon/**"
+      instructions: "Verify crash/interruption recovery, SQLite WAL migrations (idempotent column_exists checks), OS credential binding, worktree isolation, and prevention of API key leaks in logs or context replay."
+    - path: "apps/desktop/lib/ui/**"
+      instructions: "Enforce Flint's monochrome zero-shadow desktop UI: pure neutral palette (semantic colors only for diffs and high-risk approvals), zero BoxShadow, no conditional Transform wrappers around buttons that drop first clicks, and no heavy parsing or I/O on the UI isolate."
+chat:
+  auto_reply: true

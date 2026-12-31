@@ -1,0 +1,489 @@
+use blake3::{Hash, Hasher};
+use flint_protocol::{INLINE_LIMIT, InlineText};
+use fs2::FileExt;
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use tempfile::NamedTempFile;
+
+const PENDING_PREFIX: &str = ".pending-";
+pub const MAX_RANGE_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoredText {
+    Inline(InlineText),
+    External {
+        hash: Hash,
+        bytes: u64,
+        preview: InlineText,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoredBytes {
+    Inline(Vec<u8>),
+    External { hash: Hash, bytes: u64 },
+}
+
+/// Content-verified read-only Blob handle for repeated O(1) bounded range reads
+/// without re-hashing the whole file on every page.
+pub struct VerifiedBlob {
+    file: File,
+    hash: Hash,
+    len: u64,
+}
+
+impl VerifiedBlob {
+    pub fn hash(&self) -> Hash {
+        self.hash
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn read_range(&mut self, offset: u64, max_bytes: u64) -> io::Result<Vec<u8>> {
+        if !(1..=MAX_RANGE_BYTES).contains(&max_bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Blob range must be between 1 and 1 MiB",
+            ));
+        }
+        if offset >= self.len {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(max_bytes).min(self.len);
+        let count = usize::try_from(end - offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Blob range is too large"))?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut result = vec![0_u8; count];
+        self.file.read_exact(&mut result)?;
+        Ok(result)
+    }
+
+    pub fn into_file(self) -> File {
+        self.file
+    }
+}
+
+struct PendingMarker {
+    path: PathBuf,
+    file: File,
+}
+
+pub struct BlobStore {
+    dir: PathBuf,
+    pub(crate) writable: bool,
+    pending: Mutex<HashMap<PathBuf, File>>,
+}
+
+impl BlobStore {
+    /// `dir` must be a private data directory, never a workspace path supplied by a model.
+    pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)?;
+        Self::existing(dir.to_owned(), true)
+    }
+
+    pub(crate) fn existing(dir: PathBuf, writable: bool) -> io::Result<Self> {
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(io::Error::other("expected a real Blob directory"));
+        }
+        Ok(Self {
+            dir,
+            writable,
+            pending: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// UTF-8 tool output / diff chunks. Small results never touch disk. For large results
+    /// only a bounded prefix is retained, independent of chunk placement and line length.
+    pub fn put_text<S: AsRef<str>>(
+        &self,
+        chunks: impl IntoIterator<Item = io::Result<S>>,
+    ) -> io::Result<StoredText> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only Blob store",
+            ));
+        }
+        let mut prefix = String::new();
+        let mut bytes = 0_u64;
+        let mut external: Option<(BufWriter<NamedTempFile>, Hasher)> = None;
+        for chunk in chunks {
+            let chunk = chunk?;
+            let text = chunk.as_ref();
+            bytes = bytes
+                .checked_add(text.len() as u64)
+                .ok_or_else(|| invalid("Blob length overflow"))?;
+            if bytes <= INLINE_LIMIT as u64 {
+                prefix.push_str(text);
+                continue;
+            }
+            if external.is_none() {
+                let mut writer = BufWriter::new(NamedTempFile::new_in(&self.dir)?);
+                let mut hash = Hasher::new();
+                writer.write_all(prefix.as_bytes())?;
+                hash.update(prefix.as_bytes());
+                let cut = text.floor_char_boundary(INLINE_LIMIT - prefix.len());
+                prefix.push_str(&text[..cut]);
+                external = Some((writer, hash));
+            }
+            if let Some((writer, hash)) = &mut external {
+                writer.write_all(text.as_bytes())?;
+                hash.update(text.as_bytes());
+            }
+        }
+        let Some((writer, hash)) = external else {
+            return Ok(StoredText::Inline(prefix.try_into().map_err(invalid)?));
+        };
+        let hash = hash.finalize();
+        let temp = writer.into_inner().map_err(|e| e.into_error())?;
+        temp.as_file().sync_all()?;
+
+        // The marker is durable and locked before publication. A restart can therefore
+        // distinguish an in-flight publication from an arbitrary file in this directory.
+        self.publish(temp, hash)?;
+
+        if let Some((offset, _)) = prefix.match_indices('\n').nth(19) {
+            prefix.truncate(offset + 1);
+        }
+        Ok(StoredText::External {
+            hash,
+            bytes,
+            preview: prefix.try_into().map_err(invalid)?,
+        })
+    }
+
+    /// Store arbitrary file bytes without decoding them as UTF-8. Small values stay inline.
+    /// Larger values stream to a temporary file and are published only after hashing and fsync.
+    pub fn put_reader(&self, source: impl Read) -> io::Result<StoredBytes> {
+        self.store_bytes(source, INLINE_LIMIT)
+    }
+
+    pub(crate) fn put_image(&self, bytes: &[u8]) -> io::Result<Hash> {
+        match self.store_bytes(bytes, 0)? {
+            StoredBytes::External { hash, .. } => Ok(hash),
+            StoredBytes::Inline(_) => Err(invalid("empty image")),
+        }
+    }
+
+    fn store_bytes(&self, mut source: impl Read, inline_limit: usize) -> io::Result<StoredBytes> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only Blob store",
+            ));
+        }
+
+        let mut inline = Vec::with_capacity(INLINE_LIMIT);
+        let mut bytes = 0_u64;
+        let mut external: Option<(BufWriter<NamedTempFile>, Hasher)> = None;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = source.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            bytes = bytes
+                .checked_add(count as u64)
+                .ok_or_else(|| invalid("Blob length overflow"))?;
+            let chunk = &buffer[..count];
+            if external.is_none() && bytes <= inline_limit as u64 {
+                inline.extend_from_slice(chunk);
+                continue;
+            }
+            if external.is_none() {
+                let mut writer = BufWriter::new(NamedTempFile::new_in(&self.dir)?);
+                let mut hash = Hasher::new();
+                writer.write_all(&inline)?;
+                hash.update(&inline);
+                external = Some((writer, hash));
+            }
+            if let Some((writer, hash)) = &mut external {
+                writer.write_all(chunk)?;
+                hash.update(chunk);
+            }
+        }
+
+        let Some((writer, hash)) = external else {
+            return Ok(StoredBytes::Inline(inline));
+        };
+        let hash = hash.finalize();
+        let temp = writer.into_inner().map_err(|error| error.into_error())?;
+        temp.as_file().sync_all()?;
+        self.publish(temp, hash)?;
+        Ok(StoredBytes::External { hash, bytes })
+    }
+
+    /// Verify once, then reuse the same seekable handle for paged reads. History queries
+    /// never open the content. A typed hash cannot escape the data directory.
+    pub fn open_verified(&self, hash: Hash) -> io::Result<File> {
+        Ok(self.open_verified_blob(hash)?.into_file())
+    }
+
+    /// Open a content-verified Blob handle suitable for repeated paged `read_range`
+    /// calls without repeating full-file BLAKE3 verification on each page.
+    pub fn open_verified_blob(&self, hash: Hash) -> io::Result<VerifiedBlob> {
+        let path = self.path(hash);
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() {
+            return Err(invalid("expected a regular Blob file"));
+        }
+        let mut file = File::open(&path)?;
+        let len = file.metadata()?.len();
+        let mut digest = Hasher::new();
+        digest.update_reader(&mut file)?;
+        if digest.finalize() != hash {
+            return Err(invalid("Blob hash mismatch"));
+        }
+        file.rewind()?;
+        Ok(VerifiedBlob { file, hash, len })
+    }
+
+    /// Read a bounded range without exposing the on-disk path to callers.
+    pub fn read_range(&self, hash: Hash, offset: u64, max_bytes: u64) -> io::Result<Vec<u8>> {
+        if !(1..=MAX_RANGE_BYTES).contains(&max_bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Blob range must be between 1 and 1 MiB",
+            ));
+        }
+        self.open_verified_blob(hash)?.read_range(offset, max_bytes)
+    }
+
+    pub(crate) fn file_len(&self, hash: Hash) -> io::Result<u64> {
+        let meta = fs::symlink_metadata(self.path(hash))?;
+        if !meta.is_file() {
+            return Err(invalid("expected a regular Blob file"));
+        }
+        Ok(meta.len())
+    }
+
+    /// Remove only markers which are no longer referenced by the ownership catalog.
+    /// Unknown files are deliberately not scanned or deleted.
+    pub(crate) fn recover<F>(&self, mut has_reference: F) -> io::Result<()>
+    where
+        F: FnMut(Hash) -> io::Result<bool>,
+    {
+        if !self.writable {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.starts_with(PENDING_PREFIX) || self.is_owned(&path)? {
+                continue;
+            }
+            let Some(expected_hash) = marker_hash_from_name(name) else {
+                continue;
+            };
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let mut marker = match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(marker) => marker,
+                Err(error) if lock_is_held(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            match marker.try_lock_exclusive() {
+                Ok(()) => (),
+                Err(error) if lock_is_held(&error) => continue,
+                Err(error) => return Err(error),
+            }
+            let mut contents = String::new();
+            marker.read_to_string(&mut contents)?;
+            let Ok(hash) = Hash::from_hex(contents.trim()) else {
+                // A damaged marker is not proof of ownership or abandonment.
+                drop(marker);
+                continue;
+            };
+            if hash != expected_hash {
+                drop(marker);
+                continue;
+            }
+            if has_reference(hash)? {
+                drop(marker);
+                remove_if_present(&path)?;
+                continue;
+            }
+
+            // The marker was created before this exact content-addressed publication.
+            // Only remove a regular file or a symlink at that exact name; never recurse.
+            let blob = self.path(hash);
+            match fs::symlink_metadata(&blob) {
+                Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
+                    fs::remove_file(&blob)?;
+                }
+                Ok(_) => {
+                    drop(marker);
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => {
+                    drop(marker);
+                    return Err(error);
+                }
+            }
+            drop(marker);
+            remove_if_present(&path)?;
+        }
+        Ok(())
+    }
+
+    /// A successful SQL commit makes the content owned. Remove only this store's
+    /// publication markers; other concurrent writers retain their own leases.
+    pub(crate) fn release_pending(&self, hash: Hash) -> io::Result<()> {
+        let paths = self.owned_paths(hash)?;
+        for path in paths {
+            self.drop_owned_marker(&path, true)?;
+        }
+        Ok(())
+    }
+
+    /// A dropped transaction unlocks its markers but leaves them for the next
+    /// recovery pass to decide using the committed ownership catalog.
+    pub(crate) fn unlock_pending(&self, hash: Hash) -> io::Result<()> {
+        let paths = self.owned_paths(hash)?;
+        for path in paths {
+            self.drop_owned_marker(&path, false)?;
+        }
+        Ok(())
+    }
+
+    fn create_pending(&self, hash: Hash) -> io::Result<PendingMarker> {
+        let prefix = format!("{PENDING_PREFIX}{}-", hash.to_hex());
+        let mut marker = tempfile::Builder::new()
+            .prefix(&prefix)
+            .tempfile_in(&self.dir)?;
+        marker.as_file_mut().write_all(hash.to_hex().as_bytes())?;
+        marker.as_file_mut().sync_all()?;
+        let (file, path) = marker.keep().map_err(|error| error.error)?;
+        file.try_lock_exclusive()?;
+        Ok(PendingMarker { path, file })
+    }
+
+    fn publish(&self, temp: NamedTempFile, hash: Hash) -> io::Result<()> {
+        let marker = self.create_pending(hash)?;
+        let publish = match temp.persist_noclobber(self.path(hash)) {
+            Ok(_) => Ok(()),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                // Concurrent writers can race to publish. Never trust an existing file by name.
+                self.open_verified(hash).map(|_| ())
+            }
+            Err(error) => Err(error.error),
+        };
+        if let Err(error) = publish {
+            self.discard_marker(marker);
+            return Err(error);
+        }
+        self.track_marker(marker)
+    }
+
+    fn track_marker(&self, marker: PendingMarker) -> io::Result<()> {
+        self.pending
+            .lock()
+            .map_err(|_| io::Error::other("Blob marker lock poisoned"))?
+            .insert(marker.path, marker.file);
+        Ok(())
+    }
+
+    fn discard_marker(&self, marker: PendingMarker) {
+        drop(marker.file);
+        let _ = remove_if_present(&marker.path);
+    }
+
+    fn is_owned(&self, path: &Path) -> io::Result<bool> {
+        Ok(self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("Blob marker lock poisoned"))?
+            .contains_key(path))
+    }
+
+    fn owned_paths(&self, hash: Hash) -> io::Result<Vec<PathBuf>> {
+        let prefix = format!("{PENDING_PREFIX}{}-", hash.to_hex());
+        Ok(self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("Blob marker lock poisoned"))?
+            .keys()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn drop_owned_marker(&self, path: &Path, delete: bool) -> io::Result<()> {
+        let marker = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("Blob marker lock poisoned"))?
+            .remove(path);
+        drop(marker);
+        if delete {
+            remove_if_present(path)?;
+        }
+        Ok(())
+    }
+
+    /// Called under the catalog writer lock after the last reference was
+    /// committed away. A staged publication can still belong to another writer.
+    pub(crate) fn remove_unreferenced(&self, hash: Hash) -> io::Result<bool> {
+        for entry in fs::read_dir(&self.dir)? {
+            if entry?.file_name().to_str().and_then(marker_hash_from_name) == Some(hash) {
+                return Ok(false);
+            }
+        }
+        remove_if_present(&self.path(hash))?;
+        Ok(true)
+    }
+
+    fn path(&self, hash: Hash) -> PathBuf {
+        self.dir.join(hash.to_hex().as_str())
+    }
+}
+
+fn marker_hash_from_name(name: &str) -> Option<Hash> {
+    let rest = name.strip_prefix(PENDING_PREFIX)?;
+    let hex = rest.split_once('-')?.0;
+    if hex.len() != 64 {
+        return None;
+    }
+    Hash::from_hex(hex).ok()
+}
+
+fn lock_is_held(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        // Windows ERROR_LOCK_VIOLATION, returned while opening a file with an
+        // exclusive fs2 lock held by another process.
+        || error.raw_os_error() == Some(33)
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}

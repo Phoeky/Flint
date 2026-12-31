@@ -1,0 +1,30 @@
+# Rust and Flutter build output. Commit Cargo.lock and apps/desktop/pubspec.lock.
+target/
+/dist/
+
+# Runtime state, generated SQLite fixtures and sidecars
+.flint/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Local credentials and signing material
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Temporary files and OS metadata
+/TMP/
+*.log
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
+Desktop.ini

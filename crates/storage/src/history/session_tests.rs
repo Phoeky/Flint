@@ -1,0 +1,120 @@
+use super::*;
+use crate::{Artifact, ArtifactKind, SnapshotFile, SnapshotRecord, StoredText};
+
+#[test]
+fn migration_first_prompt_manual_lock_and_archive_pagination() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut db = History::open(temp.path())?;
+    let batch = db.begin()?;
+    batch.add_turn("chat-1", 1, " # 你好  世界。后半句", "")?;
+    batch.commit()?;
+    db.db.execute_batch("CREATE TABLE desktop_sessions(id INTEGER PRIMARY KEY) STRICT; INSERT INTO desktop_sessions VALUES (1)")?;
+    db.init_desktop()?;
+    assert_eq!(db.chat_title(1)?, "你好 世界");
+    db.create_chat()?;
+    db.rename_session(2, " 手工 ")?;
+    for bad in ["", " ", "标题\n", "\t标题", &"中".repeat(43)] {
+        assert!(db.rename_session(2, bad).is_err());
+    }
+    let batch = db.begin()?;
+    batch.add_turn("chat-2", 1, "不覆盖", "回答")?;
+    batch.add_turn("chat-1", 2, "无效覆盖", "")?;
+    batch.commit()?;
+    db.init_desktop()?;
+    assert_eq!(db.chat_title(2)?, "手工");
+    assert_eq!(db.chat_title(1)?, "你好 世界");
+    for _ in 0..100 {
+        db.create_chat()?;
+    }
+    for id in 1..=51 {
+        db.archive_session(id, true)?;
+    }
+    for (id, archived) in [(1, true), (52, false)] {
+        db.pin_session(id, true)?;
+        let (first, cursor) = db.chat_sessions_in(None, archived)?;
+        assert_eq!(first.len(), 50);
+        assert_eq!(first[0].session_id, format!("chat-{id}"));
+        let (last, end) = db.chat_sessions_in(cursor, archived)?;
+        assert!(end.is_none());
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].session_id, format!("chat-{}", id + 1));
+    }
+    Ok(())
+}
+
+#[test]
+fn deletion_also_handles_catalogs_with_the_optional_plan_schema() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = History::open(temp.path())?;
+    db.db.execute_batch(include_str!("../plan_schema.sql"))?;
+    db.init_desktop()?;
+    db.create_chat()?;
+    db.delete_session(1)?;
+    assert!(!db.has_chat(1)?);
+    Ok(())
+}
+
+#[test]
+fn deleting_shared_artifacts_and_snapshots_respects_owners_and_pending_approval() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut db = History::open(temp.path())?;
+    db.init_desktop()?;
+    db.create_chat()?;
+    db.create_chat()?;
+    let text = "临时".repeat(1000);
+    let body = db.blobs().put_text([Ok(&text)])?;
+    let StoredText::External { hash, .. } = body else {
+        panic!("external")
+    };
+    let content = db.blobs().put_reader(text.as_bytes())?;
+    let batch = db.begin()?;
+    batch.add_turn("chat-1", 1, "q", "a")?;
+    batch.add_artifact(
+        "chat-1",
+        1,
+        &Artifact {
+            call_id: "测试".into(),
+            kind: ArtifactKind::Tool,
+            body,
+        },
+    )?;
+    batch.add_snapshot(&SnapshotRecord {
+        snapshot_id: "快照".into(),
+        session_id: "chat-2".into(),
+        task_id: "t".into(),
+        turn_id: "u".into(),
+        operation_fingerprint: [1; 32],
+        created_at_ms: 1,
+        files: vec![SnapshotFile {
+            path: temp.path().join("file").to_string_lossy().into_owned(),
+            existed: true,
+            read_only: false,
+            content,
+        }],
+    })?;
+    batch.commit()?;
+    db.db.execute_batch("INSERT INTO permission_requests(request_id,session_id,task_id,turn_id,operation_fingerprint,operation,target,arguments_json,impact,risk,created_at_ms,expires_at_ms,state)
+        VALUES('approval','chat-1','task','turn',zeroblob(32),'op','target','[]','impact','risk',1,2,'pending')")?;
+    assert!(db.delete_session(1).is_err());
+    assert!(db.has_chat(1)?);
+    db.db
+        .execute_batch("UPDATE permission_requests SET state='denied',resolved_at_ms=2")?;
+    db.delete_session(1)?;
+    assert!(db.blobs().open_verified(hash).is_ok());
+    db.delete_session(2)?;
+    assert!(db.blobs().open_verified(hash).is_err());
+    for table in [
+        "blob_refs",
+        "blobs",
+        "desktop_blob_gc",
+        "pragma_foreign_key_check",
+    ] {
+        assert_eq!(
+            db.db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, u32>(0))?,
+            0
+        );
+    }
+    Ok(())
+}

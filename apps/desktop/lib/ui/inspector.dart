@@ -1,0 +1,1467 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart' hide StepState;
+
+import '../generated/protocol.dart';
+import '../ipc/history_pipe.dart';
+import '../ipc/terminal_tail.dart';
+import '../session_controller.dart';
+import 'git_panel.dart';
+import 'markdown.dart';
+import 'primitives.dart';
+import 'syntax.dart';
+import 'tokens.dart';
+import 'transcript.dart';
+
+/// Clean right-hand desktop Inspector drawer (`计划 / 变更 / 审批 / 终端`) with
+/// borderless `FlintPillTabs`, single-child `FlintFadeIn` tab switching,
+/// semantic `+N -M` file diff cards, worktree verification, per-turn undo,
+/// shared `FlintApprovalCard`, and live-visibility bounded read-only terminal.
+class FlintInspector extends StatefulWidget {
+  const FlintInspector({
+    super.key,
+    required this.session,
+    this.workspace,
+    this.directWorkspace = false,
+    this.command,
+    this.onBranchChanged,
+    this.onRequestFileChange,
+    this.openedFiles = const [],
+    this.activeFileIndex = 0,
+    this.onSelectFile,
+    this.onCloseFile,
+    this.focusChangePath,
+    required this.tab,
+    required this.visible,
+    required this.onTabChanged,
+    required this.onClose,
+  });
+
+  final SessionController? session;
+  final Workspace? workspace;
+  final bool directWorkspace;
+  final Future<DesktopReply> Function(DesktopCommand)? command;
+  final VoidCallback? onBranchChanged;
+  final ValueChanged<String>? onRequestFileChange;
+  final List<InspectorFilePreview> openedFiles;
+  final int activeFileIndex;
+  final ValueChanged<int>? onSelectFile;
+  final ValueChanged<int>? onCloseFile;
+  final String? focusChangePath;
+  final int tab;
+  final bool visible;
+  final ValueChanged<int> onTabChanged;
+  final VoidCallback onClose;
+
+  @override
+  State<FlintInspector> createState() => _FlintInspectorState();
+}
+
+const List<({String label, String description, FlintGlyph icon})>
+kInspectorPanels = [
+  (label: '计划', description: '任务步骤与进度', icon: FlintGlyph.plan),
+  (label: '变更', description: '文件差异与撤销', icon: FlintGlyph.diff),
+  (label: '审批', description: '操作权限确认', icon: FlintGlyph.shield),
+  (label: '终端', description: '受控命令输出', icon: FlintGlyph.terminal),
+  (label: 'Git', description: '分支与远端推送', icon: FlintGlyph.branch),
+  (label: '文件', description: '代码侧栏预览', icon: FlintGlyph.fileCode),
+];
+
+class _FlintInspectorState extends State<FlintInspector> {
+  double _tabDir = 1.0;
+  int _lastPending = 0;
+
+  @override
+  void didUpdateWidget(FlintInspector oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.tab != widget.tab) {
+      _tabDir = widget.tab > oldWidget.tab ? 1.0 : -1.0;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final session = widget.session;
+    final safeTab = widget.tab.clamp(0, kInspectorPanels.length - 1);
+    final meta = kInspectorPanels[safeTab];
+    final menuOptions = [
+      for (final item in kInspectorPanels)
+        '${item.label} · ${item.description}',
+    ];
+
+    return ColoredBox(
+      color: p.sidebar,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 10, 10),
+            child: Row(
+              spacing: 8,
+              children: [
+                FlintPopoverMenu(
+                  key: const ValueKey('inspector-panel-picker'),
+                  label: meta.label,
+                  icon: meta.icon,
+                  options: menuOptions,
+                  index: safeTab,
+                  compact: true,
+                  onSelected: widget.onTabChanged,
+                ),
+                if (session == null)
+                  Text(
+                    '检查器',
+                    style: FlintText.style(
+                      size: 12,
+                      weight: FontWeight.w500,
+                      color: p.muted,
+                    ),
+                  )
+                else
+                  ListenableBuilder(
+                    listenable: session.reviewRevision,
+                    builder: (context, _) {
+                      final count = session.pendingCount;
+                      if (count > 0) _lastPending = count;
+                      if (count == 0) {
+                        return Text(
+                          '检查器',
+                          style: FlintText.style(
+                            size: 12,
+                            weight: FontWeight.w500,
+                            color: p.muted,
+                          ),
+                        );
+                      }
+                      return GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => widget.onTabChanged(2),
+                        child: MouseRegion(
+                          cursor: SystemMouseCursors.click,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: p.dangerBg,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              '${count > 0 ? count : _lastPending} 待审批',
+                              style: FlintText.style(
+                                size: 11.5,
+                                weight: FontWeight.w500,
+                                color: p.dangerFg,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                const Spacer(),
+                FlintButton(
+                  icon: FlintGlyph.close,
+                  tooltip: '关闭检查器 (Ctrl+Alt+B)',
+                  height: 30,
+                  iconSize: 15,
+                  onPressed: widget.onClose,
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: safeTab == 5
+                ? _FilesTab(
+                    files: widget.openedFiles,
+                    activeIndex: widget.activeFileIndex,
+                    session: session,
+                    onSelect: widget.onSelectFile,
+                    onClose: widget.onCloseFile,
+                    onRequestFileChange: widget.onRequestFileChange,
+                  )
+                : safeTab == 4
+                ? FlintGitPanel(
+                    workspace: widget.workspace,
+                    directWorkspace: widget.directWorkspace,
+                    session: session,
+                    command: widget.command,
+                    onBranchChanged: widget.onBranchChanged,
+                  )
+                : session == null
+                ? _EmptyInspectorState(
+                    icon: meta.icon,
+                    title: '尚未选择会话',
+                    subtitle: '发送第一条消息后，可在此查看计划、文件变更与终端输出。',
+                  )
+                : FlintSlideSwitch(
+                    direction: _tabDir,
+                    axis: Axis.horizontal,
+                    distance: 8,
+                    child: KeyedSubtree(
+                      key: ValueKey(
+                        '${session.feed.cursor.sessionId}:$safeTab',
+                      ),
+                      child: switch (safeTab) {
+                        0 => _PlanTab(session: session),
+                        1 => _ChangesTab(
+                          session: session,
+                          focusPath: widget.focusChangePath,
+                          onRequestFileChange: widget.onRequestFileChange,
+                        ),
+                        2 => _ApprovalsTab(session: session),
+                        _ => _TerminalTab(
+                          session: session,
+                          visible: widget.visible,
+                        ),
+                      },
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PlanTab extends StatelessWidget {
+  const _PlanTab({required this.session});
+  final SessionController session;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: session.reviewRevision,
+      builder: (context, _) {
+        final live = session.head;
+        final steps = live?.steps.values.toList() ?? const [];
+        if (steps.isEmpty) {
+          return const _EmptyInspectorState(
+            icon: FlintGlyph.plan,
+            title: '暂无执行计划',
+            subtitle: '当任务生成分步计划时，每一步的实时进度与旋转状态会同步到这里。',
+          );
+        }
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
+          children: [
+            FlintPlanCard(
+              steps: steps,
+              toolCount: live?.tools.length ?? 0,
+              running: live != null && !live.terminal,
+              initiallyExpanded: true,
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _ChangesTab extends StatefulWidget {
+  const _ChangesTab({
+    required this.session,
+    this.focusPath,
+    this.onRequestFileChange,
+  });
+  final SessionController session;
+  final String? focusPath;
+  final ValueChanged<String>? onRequestFileChange;
+
+  @override
+  State<_ChangesTab> createState() => _ChangesTabState();
+}
+
+class _ChangesTabState extends State<_ChangesTab> {
+  List<FileChange> _files = const [];
+  Map<String, TurnWorktree> _worktrees = const {};
+  int? _nextBefore;
+  bool _loading = false;
+  String? _error;
+  int _loadedVersion = -1;
+
+  final Set<String> _expanded = {};
+  final Map<String, String> _externalDiffs = {};
+  final Map<String, int?> _externalOffsets = {};
+  final Set<String> _loadingDiffs = {};
+  final Map<String, List<WorktreeFileCheck>> _checks = {};
+  final Set<String> _checking = {};
+  String? _checkNotice;
+  String _lastUndoNotice = '';
+  String _lastCheckNotice = '';
+
+  @override
+  void initState() {
+    super.initState();
+    widget.session.reviewRevision.addListener(_onRevision);
+    unawaited(_refresh());
+  }
+
+  @override
+  void didUpdateWidget(_ChangesTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session != widget.session) {
+      oldWidget.session.reviewRevision.removeListener(_onRevision);
+      widget.session.reviewRevision.addListener(_onRevision);
+      _resetAndRefresh();
+    } else if (oldWidget.focusPath != widget.focusPath &&
+        widget.focusPath != null) {
+      _autoExpandFocused(_files);
+      unawaited(_refresh());
+    }
+  }
+
+  void _autoExpandFocused(List<FileChange> files) {
+    final target = widget.focusPath
+        ?.replaceAll(r'\', '/')
+        .replaceFirst(RegExp(r'^(?:\./)+'), '')
+        .toLowerCase();
+    if (target == null || target.isEmpty) return;
+    for (final f in files) {
+      final norm = f.path.replaceAll(r'\', '/').toLowerCase();
+      if (norm == target ||
+          target.endsWith('/$norm') ||
+          norm.endsWith('/$target')) {
+        final key = '${f.turnId}:${f.diff.callId}';
+        _expanded.add(key);
+        if (f.diff.body is HistoryBodyExternal &&
+            !_externalDiffs.containsKey(key)) {
+          unawaited(_loadExternalDiff(f));
+        }
+        break;
+      }
+    }
+  }
+
+  void _onRevision() {
+    if (widget.session.changesVersion != _loadedVersion) {
+      unawaited(_refresh());
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _resetAndRefresh() {
+    _files = const [];
+    _worktrees = const {};
+    _nextBefore = null;
+    _expanded.clear();
+    _externalDiffs.clear();
+    _externalOffsets.clear();
+    _checks.clear();
+    _checkNotice = null;
+    unawaited(_refresh());
+  }
+
+  @override
+  void dispose() {
+    widget.session.reviewRevision.removeListener(_onRevision);
+    super.dispose();
+  }
+
+  Future<void> _refresh({bool more = false}) async {
+    if (_loading || !widget.session.changesReady) return;
+    final version = widget.session.changesVersion;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final reply = await widget.session.loadChanges(
+        before: more ? _nextBefore : null,
+      );
+      if (!mounted) return;
+      final treeMap = <String, TurnWorktree>{
+        if (more) ..._worktrees,
+        for (final t in reply.worktrees ?? const <TurnWorktree>[]) t.turnId: t,
+      };
+      setState(() {
+        _files = more ? [..._files, ...reply.files] : reply.files;
+        _worktrees = treeMap;
+        _nextBefore = reply.nextBefore;
+        _loadedVersion = version;
+        _autoExpandFocused(_files);
+      });
+    } on PipeDisconnected {
+      if (mounted) setState(() => _error = '当前离线，重连后可刷新变更');
+    } on Object {
+      if (mounted) setState(() => _error = '读取变更列表失败');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _loadExternalDiff(FileChange file) async {
+    final key = '${file.turnId}:${file.diff.callId}';
+    if (_loadingDiffs.contains(key)) return;
+    setState(() => _loadingDiffs.add(key));
+    try {
+      final offset = _externalOffsets[key] ?? 0;
+      final page = await widget.session.readDiff(file, offset);
+      if (!mounted) return;
+      setState(() {
+        _externalDiffs[key] = '${_externalDiffs[key] ?? ''}${page.text}';
+        _externalOffsets[key] = page.nextOffset;
+      });
+    } on Object {
+      // Keep current content
+    } finally {
+      if (mounted) setState(() => _loadingDiffs.remove(key));
+    }
+  }
+
+  Future<void> _verifyWorktree(
+    TurnWorktree tree,
+    List<FileChange> turnFiles,
+  ) async {
+    if (_checking.contains(tree.turnId)) return;
+    setState(() {
+      _checking.add(tree.turnId);
+      _checkNotice = null;
+    });
+    try {
+      final result = await widget.session.checkWorktree(
+        tree,
+        turnFiles,
+        widget.session.changesVersion,
+      );
+      if (!mounted) return;
+      setState(() => _checks[tree.turnId] = result);
+    } on Object {
+      if (mounted) setState(() => _checkNotice = '工作树核对失败');
+    } finally {
+      if (mounted) setState(() => _checking.remove(tree.turnId));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    if (_loading && _files.isEmpty) {
+      return Center(
+        child: Text('加载变更…', style: FlintText.style(size: 12, color: p.muted)),
+      );
+    }
+    if (_error != null && _files.isEmpty) {
+      return _EmptyInspectorState(
+        icon: FlintGlyph.diff,
+        title: _error!,
+        subtitle: '确认 Daemon 在线后可重新加载。',
+        actionLabel: '重试',
+        onAction: () => unawaited(_refresh()),
+      );
+    }
+    if (_files.isEmpty) {
+      return const _EmptyInspectorState(
+        icon: FlintGlyph.diff,
+        title: '暂无文件变更',
+        subtitle: '修改工作区文件后，逐文件差异与按轮撤销将展示在这里。',
+      );
+    }
+
+    // Group files by turnId preserving daemon order (newest first).
+    final turnOrder = <String>[];
+    final grouped = <String, List<FileChange>>{};
+    for (final f in _files) {
+      if (grouped.putIfAbsent(f.turnId, () => []).isEmpty) {
+        turnOrder.add(f.turnId);
+      }
+      grouped[f.turnId]!.add(f);
+    }
+
+    final undoNote = widget.session.undoNotice;
+    if (undoNote != null) _lastUndoNotice = undoNote;
+    if (_checkNotice != null) _lastCheckNotice = _checkNotice!;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 16),
+      children: [
+        FlintAccordion(
+          expanded: undoNote != null,
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
+                child: Text(
+                  undoNote ?? _lastUndoNotice,
+                  style: FlintText.style(size: 12, color: p.muted),
+                ),
+              ),
+            ),
+          ),
+        ),
+        FlintAccordion(
+          expanded: _checkNotice != null,
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              _checkNotice ?? _lastCheckNotice,
+              style: FlintText.style(size: 12, color: p.dangerFg),
+            ),
+          ),
+        ),
+        for (final turnId in turnOrder)
+          _buildTurnGroup(p, turnId, grouped[turnId]!),
+        if (_nextBefore != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: FlintButton(
+              label: _loading ? '加载中…' : '加载更早变更',
+              tonal: true,
+              height: 32,
+              fontSize: 13,
+              onPressed: _loading
+                  ? null
+                  : () => unawaited(_refresh(more: true)),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildTurnGroup(
+    FlintPalette p,
+    String turnId,
+    List<FileChange> files,
+  ) {
+    final first = files.first;
+    final tree = _worktrees[turnId];
+    final checks = _checks[turnId];
+    final checkByPath = {
+      for (final c in checks ?? const <WorktreeFileCheck>[]) c.path: c.matches,
+    };
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Row(
+            spacing: 6,
+            children: [
+              Text(
+                '第 ${first.number} 轮',
+                style: FlintText.style(
+                  size: 12,
+                  weight: FontWeight.w600,
+                  color: p.fg,
+                ),
+              ),
+              Text(
+                '${files.length} 个文件',
+                style: FlintText.style(size: 11, color: p.muted),
+              ),
+              if (first.undone)
+                Text('已撤销', style: FlintText.style(size: 11, color: p.muted)),
+              const Spacer(),
+              if (!first.undone)
+                FlintButton(
+                  label: '撤销本轮',
+                  tonal: true,
+                  height: 30,
+                  fontSize: 12.5,
+                  onPressed: widget.session.canUndo
+                      ? () => unawaited(
+                          widget.session.undoTurn(
+                            first,
+                            widget.session.changesVersion,
+                          ),
+                        )
+                      : null,
+                ),
+            ],
+          ),
+          if (tree != null)
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 6,
+                  children: [
+                    Row(
+                      spacing: 6,
+                      children: [
+                        FlintIcon(FlintGlyph.branch, size: 12, color: p.muted),
+                        Expanded(
+                          child: Text(
+                            tree.branch,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FlintText.style(
+                              size: 12,
+                              color: p.fg,
+                              monospace: true,
+                            ),
+                          ),
+                        ),
+                        FlintButton(
+                          icon: FlintGlyph.copy,
+                          tooltip: '复制工作树路径',
+                          height: 28,
+                          iconSize: 14,
+                          onPressed: () => unawaited(
+                            Clipboard.setData(ClipboardData(text: tree.path)),
+                          ),
+                        ),
+                        if (tree.verified == true && !first.undone)
+                          FlintButton(
+                            label: _checking.contains(turnId) ? '核对中…' : '核对',
+                            tonal: true,
+                            height: 28,
+                            fontSize: 12,
+                            onPressed:
+                                widget.session.canUndo &&
+                                    !_checking.contains(turnId)
+                                ? () => unawaited(_verifyWorktree(tree, files))
+                                : null,
+                          ),
+                      ],
+                    ),
+                    Text(
+                      tree.path,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(
+                        size: 11,
+                        color: p.muted,
+                        monospace: true,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          for (final file in files)
+            _buildFileCard(p, file, checkByPath[file.path]),
+        ],
+      ),
+    );
+  }
+
+  static ({String name, String? dir}) _splitFilePath(String raw) {
+    final norm = raw.replaceAll(r'\', '/');
+    final slash = norm.lastIndexOf('/');
+    if (slash < 0 || slash == norm.length - 1) {
+      return (name: norm, dir: null);
+    }
+    return (name: norm.substring(slash + 1), dir: norm.substring(0, slash));
+  }
+
+  Widget _buildFileCard(FlintPalette p, FileChange file, bool? matchStatus) {
+    final key = '${file.turnId}:${file.diff.callId}';
+    final expanded = _expanded.contains(key);
+    final parts = _splitFilePath(file.path);
+    final inline = switch (file.diff.body) {
+      HistoryBodyInline(:final text) => text.value,
+      HistoryBodyExternal() => null,
+    };
+    final external = _externalDiffs[key];
+    final body = inline ?? external;
+    final delta = body != null ? countDiffLines(body) : null;
+    final hasMore =
+        file.diff.body is HistoryBodyExternal &&
+        (_externalOffsets.containsKey(key)
+            ? _externalOffsets[key] != null
+            : true);
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                setState(() {
+                  if (expanded) {
+                    _expanded.remove(key);
+                  } else {
+                    _expanded.add(key);
+                  }
+                });
+                if (!expanded &&
+                    file.diff.body is HistoryBodyExternal &&
+                    !_externalDiffs.containsKey(key)) {
+                  unawaited(_loadExternalDiff(file));
+                }
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                child: Row(
+                  spacing: 7,
+                  children: [
+                    AnimatedRotation(
+                      turns: expanded ? 0.25 : 0.0,
+                      duration: FlintMotion.fast,
+                      curve: FlintMotion.easeOut,
+                      child: FlintIcon(
+                        FlintGlyph.chevronRight,
+                        size: 12,
+                        color: p.muted,
+                      ),
+                    ),
+                    Expanded(
+                      child: Tooltip(
+                        message: file.path.replaceAll(r'\', '/'),
+                        waitDuration: const Duration(milliseconds: 450),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          spacing: 1,
+                          children: [
+                            Text(
+                              parts.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 12.5,
+                                weight: FontWeight.w500,
+                                color: p.fg,
+                                monospace: true,
+                              ),
+                            ),
+                            if (parts.dir case final dir?)
+                              Text(
+                                dir,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FlintText.style(
+                                  size: 11,
+                                  color: p.muted,
+                                  monospace: true,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (matchStatus != null)
+                      Text(
+                        matchStatus ? '一致' : '有差异',
+                        style: FlintText.style(
+                          size: 11,
+                          color: matchStatus ? p.diffAddFg : p.dangerFg,
+                        ),
+                      ),
+                    if (delta != null)
+                      DiffDeltaBadges(
+                        added: delta.added,
+                        removed: delta.removed,
+                      ),
+                    if (widget.onRequestFileChange != null)
+                      FlintButton(
+                        key: ValueKey('change-ask-${file.path}'),
+                        icon: FlintGlyph.quote,
+                        tooltip: '针对此文件提要求',
+                        height: 26,
+                        iconSize: 13,
+                        onPressed: () => widget.onRequestFileChange!(file.path),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          FlintAccordion(
+            expanded: expanded,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 6,
+                children: [
+                  FlintDiffView(
+                    text:
+                        body ??
+                        (file.diff.body is HistoryBodyExternal
+                            ? (file.diff.body as HistoryBodyExternal)
+                                  .blob
+                                  .preview
+                                  .value
+                            : ''),
+                    maxHeight: 320,
+                  ),
+                  if (hasMore)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: FlintButton(
+                        label: _loadingDiffs.contains(key) ? '读取中…' : '继续读取',
+                        tonal: true,
+                        height: 30,
+                        fontSize: 12.5,
+                        onPressed: _loadingDiffs.contains(key)
+                            ? null
+                            : () => unawaited(_loadExternalDiff(file)),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ApprovalsTab extends StatelessWidget {
+  const _ApprovalsTab({required this.session});
+  final SessionController session;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return ListenableBuilder(
+      listenable: session.reviewRevision,
+      builder: (context, _) {
+        final req = session.approval;
+        final lastDecision = session.head?.lastDecision;
+        if (req == null) {
+          return _EmptyInspectorState(
+            icon: FlintGlyph.shield,
+            title: '当前无待办审批',
+            subtitle: lastDecision ?? '删除、越界读取、命令执行等高风险操作会先在此阻断并等待单次授权。',
+          );
+        }
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(12, 2, 12, 16),
+          children: [
+            FlintApprovalCard(
+              key: ObjectKey(req),
+              session: session,
+              request: req,
+            ),
+            if (lastDecision != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10, left: 4),
+                child: Text(
+                  '上次决策：$lastDecision',
+                  style: FlintText.style(size: 11, color: p.muted),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _TerminalTab extends StatefulWidget {
+  const _TerminalTab({required this.session, required this.visible});
+
+  final SessionController session;
+  final bool visible;
+
+  @override
+  State<_TerminalTab> createState() => _TerminalTabState();
+}
+
+class _TerminalTabState extends State<_TerminalTab> {
+  final List<String> _lines = [];
+  WireU64 _after = WireU64('0');
+  bool _dropped = false;
+  bool _hasTerminal = false;
+  String? _error;
+  Timer? _timer;
+  Object? _connection;
+  String? _turn;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.session.reviewRevision.addListener(_sync);
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(_TerminalTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session != widget.session) {
+      oldWidget.session.reviewRevision.removeListener(_sync);
+      oldWidget.session.closeTerminal();
+      widget.session.reviewRevision.addListener(_sync);
+      _turn = null;
+      _clear();
+    }
+    _sync();
+  }
+
+  void _clear() {
+    _lines.clear();
+    _after = WireU64('0');
+    _dropped = false;
+    _hasTerminal = false;
+    _error = null;
+  }
+
+  void _sync() {
+    final session = widget.session;
+    final turn = session.terminalTurn;
+    final connection = widget.visible && session.desktopReady && turn != null
+        ? session.connection
+        : null;
+    if (_turn == turn && _connection == connection) return;
+    _generation++;
+    _timer?.cancel();
+    session.closeTerminal();
+    if (_turn != turn) setState(_clear);
+    _turn = turn;
+    _connection = connection;
+    if (connection != null && turn != null) {
+      unawaited(_poll(turn, _generation));
+    }
+  }
+
+  Future<void> _poll(String turn, int generation) async {
+    final session = widget.session;
+    bool current() =>
+        mounted &&
+        generation == _generation &&
+        widget.visible &&
+        session == widget.session &&
+        session.desktopReady &&
+        session.connection == _connection &&
+        session.terminalTurn == turn;
+    if (!current()) return;
+    try {
+      final batch = await session.readTerminal(turn, _after, visible: current);
+      if (!current()) return;
+      if (batch == null) {
+        session.closeTerminal();
+        setState(_clear);
+        return;
+      }
+      _after = batch.next;
+      if (!_hasTerminal ||
+          _error != null ||
+          batch.lines.isNotEmpty ||
+          batch.dropped.value != '0') {
+        setState(() {
+          _hasTerminal = true;
+          _error = null;
+          _dropped |= batch.dropped.value != '0';
+          _lines.addAll(batch.lines);
+          if (_lines.length > TerminalBatch.maxLines) {
+            _lines.removeRange(0, _lines.length - TerminalBatch.maxLines);
+          }
+        });
+      }
+      if (!batch.more) {
+        session.closeTerminal();
+        return;
+      }
+      _timer = Timer(
+        batch.backlog ? Duration.zero : const Duration(milliseconds: 33),
+        () => unawaited(_poll(turn, generation)),
+      );
+    } on Object catch (error) {
+      if (!current()) return;
+      session.closeTerminal();
+      if (error is! PipeDisconnected &&
+          error is! FormatException &&
+          error is! BackendError &&
+          error is! StateError) {
+        rethrow;
+      }
+      setState(
+        () => _error = switch (error) {
+          PipeDisconnected() => '终端连接中断',
+          BackendErrorRejected(:final reason) => reason,
+          FormatException() => '终端日志格式或位置异常',
+          _ => '读取终端输出失败',
+        },
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    widget.session.reviewRevision.removeListener(_sync);
+    widget.session.closeTerminal();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    if (_error != null) {
+      return _EmptyInspectorState(
+        icon: FlintGlyph.terminal,
+        title: _error!,
+        subtitle: '后台命令不会被窗口关闭中断，重连后可补读尾部输出。',
+        actionLabel: '重试',
+        onAction: () {
+          _connection = null;
+          _sync();
+        },
+      );
+    }
+    if (_lines.isEmpty) {
+      return const _EmptyInspectorState(
+        icon: FlintGlyph.terminal,
+        title: '暂无终端输出',
+        subtitle: '执行经批准的验证命令或只读 CLI 时，只读流式日志将显示在这里。',
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          FlintAccordion(
+            expanded: _dropped,
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  child: Text(
+                    '输出超过 5MB 有界环形缓冲，早期内容已截断。',
+                    style: FlintText.style(size: 12, color: p.muted),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.bg,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: SelectionArea(
+                child: ListView.builder(
+                  key: ValueKey(_turn),
+                  reverse: true,
+                  padding: const EdgeInsets.all(10),
+                  itemCount: _lines.length,
+                  itemBuilder: (context, i) => Text(
+                    _lines[_lines.length - 1 - i],
+                    style: FlintText.code.copyWith(fontSize: 12, color: p.fg),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EmptyInspectorState extends StatelessWidget {
+  const _EmptyInspectorState({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    this.actionLabel,
+    this.onAction,
+  });
+
+  final FlintGlyph icon;
+  final String title;
+  final String subtitle;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 10,
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: p.surface,
+                shape: BoxShape.circle,
+              ),
+              alignment: Alignment.center,
+              child: FlintIcon(icon, size: 20, color: p.muted),
+            ),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: FlintText.style(
+                size: 14,
+                weight: FontWeight.w600,
+                color: p.fg,
+              ),
+            ),
+            Text(
+              subtitle,
+              textAlign: TextAlign.center,
+              style: FlintText.style(size: 13, color: p.muted, height: 1.55),
+            ),
+            if (actionLabel != null && onAction != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: FlintButton(
+                  label: actionLabel,
+                  tonal: true,
+                  height: 32,
+                  fontSize: 13,
+                  onPressed: onAction,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FilesTab extends StatelessWidget {
+  const _FilesTab({
+    required this.files,
+    required this.activeIndex,
+    required this.session,
+    this.onSelect,
+    this.onClose,
+    this.onRequestFileChange,
+  });
+
+  final List<InspectorFilePreview> files;
+  final int activeIndex;
+  final SessionController? session;
+  final ValueChanged<int>? onSelect;
+  final ValueChanged<int>? onClose;
+  final ValueChanged<String>? onRequestFileChange;
+
+  @override
+  Widget build(BuildContext context) {
+    if (files.isEmpty) {
+      return const _EmptyInspectorState(
+        icon: FlintGlyph.fileCode,
+        title: '尚未打开文件',
+        subtitle: '在对话的工具读取框中点击「侧栏查看」，即可在此切换阅读多份代码片段；修改过的文件将直达「变更」栏查看差异。',
+      );
+    }
+    final p = FlintPalette.of(context);
+    final idx = activeIndex.clamp(0, files.length - 1);
+    final active = files[idx];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (files.length > 1)
+          SizedBox(
+            height: 36,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              itemCount: files.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 6),
+              itemBuilder: (context, i) {
+                final f = files[i];
+                final selected = i == idx;
+                return DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: selected ? p.accentSurface : p.surface,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => onSelect?.call(i),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(9, 6, 4, 6),
+                          child: Text(
+                            f.title,
+                            style: FlintText.style(
+                              size: 12,
+                              weight: selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: selected ? p.fg : p.muted,
+                              monospace: true,
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (onClose != null)
+                        FlintButton(
+                          icon: FlintGlyph.close,
+                          tooltip: '关闭文件标签',
+                          height: 24,
+                          iconSize: 11,
+                          onPressed: () => onClose!(i),
+                        ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        if (files.length > 1) const SizedBox(height: 8),
+        Expanded(
+          child: _FilePreviewPane(
+            key: ObjectKey(active),
+            preview: active,
+            session: session,
+            onRequestFileChange: onRequestFileChange,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _FilePreviewPane extends StatefulWidget {
+  const _FilePreviewPane({
+    super.key,
+    required this.preview,
+    required this.session,
+    this.onRequestFileChange,
+  });
+
+  final InspectorFilePreview preview;
+  final SessionController? session;
+  final ValueChanged<String>? onRequestFileChange;
+
+  @override
+  State<_FilePreviewPane> createState() => _FilePreviewPaneState();
+}
+
+class _FilePreviewPaneState extends State<_FilePreviewPane> {
+  bool _copied = false;
+  bool _loadingMore = false;
+  String? _loadError;
+
+  String _currentText() {
+    final s = widget.session;
+    final turn = widget.preview.turn;
+    final art = widget.preview.artifact;
+    if (s != null &&
+        turn != null &&
+        art != null &&
+        art.body is HistoryBodyExternal) {
+      return s.loadedArtifactText(turn, art) ?? widget.preview.text;
+    }
+    return widget.preview.text;
+  }
+
+  Future<void> _copy() async {
+    await Clipboard.setData(ClipboardData(text: _currentText()));
+    if (!mounted) return;
+    setState(() => _copied = true);
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    if (mounted) setState(() => _copied = false);
+  }
+
+  Future<void> _loadMore() async {
+    final s = widget.session;
+    final turn = widget.preview.turn;
+    final art = widget.preview.artifact;
+    if (_loadingMore || s == null || turn == null || art == null) return;
+    setState(() {
+      _loadingMore = true;
+      _loadError = null;
+    });
+    try {
+      final offset = s.artifactOffset(turn, art);
+      final page = await s.readArtifact(turn, art, offset: offset);
+      s.cacheArtifactPage(
+        turn,
+        art,
+        offset: offset,
+        text: page.text,
+        nextOffset: page.nextOffset,
+      );
+    } on Object {
+      if (mounted) _loadError = '继续读取失败';
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final s = widget.session;
+    final turn = widget.preview.turn;
+    final art = widget.preview.artifact;
+    final badge = fileTypeBadge(
+      widget.preview.languageHint ?? widget.preview.path,
+    );
+    final cleanPath = widget.preview.path?.split(' #L').first.trim();
+
+    Widget buildBody() {
+      final text = _currentText();
+      final isExternal =
+          s != null &&
+          turn != null &&
+          art != null &&
+          art.body is HistoryBodyExternal;
+      final complete = isExternal ? s.artifactComplete(turn, art) : true;
+      final full = isExternal ? s.artifactCacheFull(turn, art) : false;
+
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 8,
+          children: [
+            Row(
+              spacing: 6,
+              children: [
+                if (badge != null)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: p.active,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      badge,
+                      style: FlintText.style(
+                        size: 10,
+                        weight: FontWeight.w600,
+                        color: p.fg,
+                        monospace: true,
+                      ),
+                    ),
+                  ),
+                Expanded(
+                  child: Tooltip(
+                    message: widget.preview.path ?? widget.preview.title,
+                    child: Text(
+                      widget.preview.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(
+                        size: 13,
+                        weight: FontWeight.w600,
+                        color: p.fg,
+                        monospace: true,
+                      ),
+                    ),
+                  ),
+                ),
+                if (cleanPath != null &&
+                    cleanPath.isNotEmpty &&
+                    widget.onRequestFileChange != null)
+                  FlintButton(
+                    icon: FlintGlyph.quote,
+                    tooltip: '针对此文件提要求',
+                    height: 30,
+                    iconSize: 14,
+                    onPressed: () => widget.onRequestFileChange!(cleanPath),
+                  ),
+                FlintButton(
+                  icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
+                  tooltip: _copied ? '已复制' : '复制全文',
+                  height: 30,
+                  iconSize: 14,
+                  onPressed: _copy,
+                ),
+              ],
+            ),
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: dark ? p.bg : p.popover,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: widget.preview.isDiff
+                      ? FlintDiffView(text: text, maxHeight: double.infinity)
+                      : SingleChildScrollView(
+                          padding: const EdgeInsets.all(14),
+                          child: Align(
+                            alignment: Alignment.topLeft,
+                            child: buildFlintCodeBody(
+                              context: context,
+                              text: text,
+                              languageHint: widget.preview.languageHint,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ),
+                ),
+              ),
+            ),
+            if (isExternal && (!complete && !full || _loadError != null))
+              Row(
+                spacing: 8,
+                children: [
+                  if (_loadError != null)
+                    Expanded(
+                      child: Text(
+                        _loadError!,
+                        style: FlintText.style(size: 12, color: p.dangerFg),
+                      ),
+                    )
+                  else
+                    const Spacer(),
+                  if (!complete && !full)
+                    FlintButton(
+                      label: _loadingMore ? '读取中…' : '继续读取更多内容',
+                      tonal: true,
+                      height: 30,
+                      fontSize: 12.5,
+                      onPressed: _loadingMore ? null : _loadMore,
+                    ),
+                ],
+              ),
+          ],
+        ),
+      );
+    }
+
+    if (s == null) return buildBody();
+    return ListenableBuilder(
+      listenable: s.artifactRevision,
+      builder: (context, _) => buildBody(),
+    );
+  }
+}

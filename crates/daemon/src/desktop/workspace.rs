@@ -1,0 +1,156 @@
+use super::{ExecutionWorker, History, Result, rejected, unavailable};
+use crate::worktree::{read_text, text_length};
+use flint_core::{NativeToolCancellationToken, NativeToolContext, NativeTools};
+use flint_protocol::{AgentMode, Workspace};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub(super) fn canonical(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() || !local(path) {
+        return Err(rejected("请选择本地项目的绝对路径"));
+    }
+    let root =
+        fs::canonicalize(path).map_err(|_| rejected("项目目录不可用，请检查路径与访问权限"))?;
+    if !local(&root) || !root.is_dir() || root.file_name().is_none() {
+        return Err(rejected("请选择本地项目文件夹"));
+    }
+    Ok(root)
+}
+
+#[cfg(windows)]
+pub(super) fn local(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+#[cfg(not(windows))]
+pub(super) fn local(_: &Path) -> bool {
+    true
+}
+
+pub(super) fn add(db: &History, path: &str) -> Result<Workspace> {
+    let root = canonical(Path::new(path))?;
+    let name = root
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| rejected("无效项目名称"))?;
+    let path = dunce::simplified(&root)
+        .to_str()
+        .filter(|s| s.len() <= 8192)
+        .ok_or_else(|| rejected("项目路径过长或无效"))?;
+    let workspaces = db.workspaces().map_err(unavailable)?;
+    for workspace in &workspaces {
+        if let Some((directory, _)) = db.cli(workspace.workspace_id).map_err(unavailable)? {
+            let directory = Path::new(&directory);
+            if directory.starts_with(&root) || root.starts_with(directory) {
+                return Err(rejected("项目与受信 CLI 目录不能重叠"));
+            }
+        }
+        if let Some((directory, _)) = db.verifiers(workspace.workspace_id).map_err(unavailable)? {
+            let directory = Path::new(&directory);
+            if directory.starts_with(&root) || root.starts_with(directory) {
+                return Err(rejected("项目与受信验证程序目录不能重叠"));
+            }
+        }
+    }
+    if workspaces.len() >= 128 && !workspaces.iter().any(|w| w.root_path == path) {
+        return Err(rejected("最多可添加 128 个项目"));
+    }
+    db.add_workspace(name, path).map_err(unavailable)
+}
+
+pub(super) fn root(db: &History, id: u32) -> Result<PathBuf> {
+    let project = db
+        .workspace(id)
+        .map_err(unavailable)?
+        .ok_or_else(|| rejected("项目不存在"))?;
+    let path = Path::new(&project.root_path);
+    let root = canonical(path)?;
+    if dunce::simplified(&root) != path {
+        return Err(rejected("项目路径已更改，请重新选择项目"));
+    }
+    Ok(root)
+}
+
+pub(super) fn rules(owner: &ExecutionWorker, id: u32) -> Result<Vec<flint_core::PrefixEntry>> {
+    let Some(workspace_id) = owner.history.chat_workspace(id).map_err(unavailable)? else {
+        return Ok(Vec::new());
+    };
+    let root = root(&owner.history, workspace_id)?;
+    load_rules(&root, &owner.store, id)
+}
+
+fn load_rules(root: &Path, store: &Path, id: u32) -> Result<Vec<flint_core::PrefixEntry>> {
+    let mut tools = None;
+    let session = format!("chat-{id}");
+    let mut rules = Vec::new();
+    for name in [".flint/rules.md", "AGENTS.md"] {
+        let path = root.join(name);
+        let Some(bytes) =
+            text_length(&path).map_err(|_| rejected(&format!("无法安全读取项目 {name}")))?
+        else {
+            continue;
+        };
+        if bytes > 64 * 1024 {
+            return Err(rejected(&format!("项目 {name} 超过 64 KiB，请精简规则")));
+        }
+        let tools = match &mut tools {
+            Some(tools) => tools,
+            None => tools.insert(
+                NativeTools::open(root, History::open(store).map_err(unavailable)?)
+                    .map_err(|_| rejected("项目目录不可用"))?,
+            ),
+        };
+        let ctx = NativeToolContext {
+            session_id: &session,
+            task_id: "rules",
+            turn_id: "rules",
+            call_id: name,
+            mode: AgentMode::Ask,
+            plan_approved: false,
+            approved_plan_scope: &[],
+            can_intercept_effects: true,
+            approval_request_id: None,
+            now_ms: crate::now_ms().map_err(unavailable)?,
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancellation: NativeToolCancellationToken::default(),
+        };
+        let text = read_text(tools, &ctx, &path, bytes)
+            .map_err(|_| rejected(&format!("无法安全读取项目 {name}，请检查文件和 UTF-8 编码")))?;
+        if !text.trim().is_empty() {
+            rules.push(flint_core::PrefixEntry::new(name, text));
+        }
+    }
+    Ok(rules)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn optional_layers_are_independent_ordered_and_guarded() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("repo");
+        let store = temp.path().join("store");
+        fs::create_dir_all(root.join(".flint"))?;
+        let root = fs::canonicalize(root)?;
+        let extra = root.join(".flint/rules.md");
+        let load = || load_rules(&root, &store, 1);
+        assert!(load().expect("empty").is_empty());
+        fs::write(&extra, "补充")?;
+        assert_eq!(load().expect("optional only")[0].content, "补充".as_bytes());
+        fs::write(root.join("AGENTS.md"), "根")?;
+        let both = load().expect("both");
+        assert_eq!(
+            both.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            [".flint/rules.md", "AGENTS.md"]
+        );
+        assert_eq!(both, load().expect("stable"));
+        fs::hard_link(&extra, root.join("other"))?;
+        assert!(load().is_err());
+        Ok(())
+    }
+}
