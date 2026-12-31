@@ -149,9 +149,11 @@ mod named_pipe {
 #[cfg(unix)]
 mod domain_socket {
     use super::*;
-    use interprocess::{
-        local_socket::ConnectOptions, os::unix::local_socket::ListenerOptionsExt as _,
-    };
+    use interprocess::local_socket::ConnectOptions;
+    #[cfg(not(target_os = "macos"))]
+    use interprocess::os::unix::local_socket::ListenerOptionsExt as _;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::fs::PermissionsExt;
     use std::{
         fs,
         os::unix::fs::{FileTypeExt, MetadataExt},
@@ -267,7 +269,21 @@ mod domain_socket {
         }
 
         async fn listen(path: &Path) -> io::Result<Listener> {
-            options(path)?.mode(0o600).create_tokio()
+            // macOS rejects fchmod() on socket descriptors; set mode 0600 on
+            // the bound socket path inside the already-0700 PrivateDir instead.
+            #[cfg(target_os = "macos")]
+            {
+                let listener = options(path)?.create_tokio()?;
+                if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+                    let _ = Self::release(path);
+                    return Err(error);
+                }
+                Ok(listener)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                options(path)?.mode(0o600).create_tokio()
+            }
         }
 
         async fn connect(path: &Path, wait: ConnectWaitMode) -> io::Result<Stream> {
