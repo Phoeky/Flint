@@ -152,9 +152,9 @@ jobs:
       - name: Run all native workspace tests (macOS with disposable Keychain)
         if: runner.os == 'macOS'
         run: |
-          # Keep test socket paths short and unlock a disposable login keychain
-          # for desktop integration tests on headless macOS runners.
-          export TMPDIR="$(mktemp -d /tmp/flint-ci.XXXXXXXX)"
+          # Keep test socket paths short and canonical (/private/tmp) and unlock
+          # a disposable login keychain for desktop integration tests on macOS CI.
+          export TMPDIR="$(mktemp -d /private/tmp/flint-ci.XXXXXXXX)"
           kc="$TMPDIR/flint-ci.keychain-db"
           pw="$(head -c 24 /dev/urandom | base64 | tr -d '\n')"
           security create-keychain -p "$pw" "$kc"

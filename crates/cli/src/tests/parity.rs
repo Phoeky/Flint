@@ -282,6 +282,7 @@ fn mcp_registration_discloses_a_short_digest_and_requires_explicit_approval() ->
         .arg(&program)
         .status()?;
     assert!(status.success(), "MCP fixture build");
+    let program = std::fs::canonicalize(&program)?;
     let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
     let mut args = vec![
         "mcp",

@@ -42,7 +42,7 @@ fn calculator(bin: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Erro
             .status()?
             .success()
     );
-    Ok(program)
+    Ok(fs::canonicalize(program)?)
 }
 
 fn sse_server(url: &str, read_only: bool) -> McpServer {
