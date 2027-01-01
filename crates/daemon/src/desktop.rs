@@ -30,6 +30,8 @@ pub(crate) fn redact_git_subject(text: &str) -> String {
 mod images;
 mod mcp;
 mod preferences;
+#[cfg(windows)]
+pub(crate) mod updater;
 pub(crate) use export::redact;
 pub(crate) use mcp::Registrations;
 mod workspace;
@@ -596,6 +598,8 @@ fn routes(
 }
 
 pub(crate) struct Desktop {
+    #[cfg(windows)]
+    updater: updater::Updater,
     owner: ExecutionWorker,
     git: git::Pending,
     mcp: mcp::Pending,
@@ -672,6 +676,8 @@ impl Desktop {
         flint_core::PinnedCli::recover_scratch(&owner.history)?;
         Ok(Self {
             owner,
+            #[cfg(windows)]
+            updater: updater::Updater::default(),
             git: git::Pending::default(),
             mcp: mcp::Pending::default(),
             uploads: images::Uploads::default(),
@@ -1048,6 +1054,37 @@ impl Desktop {
         self.uploads.expire();
         let db = &self.owner.history;
         match command {
+            #[cfg(windows)]
+            DesktopCommand::CheckUpdate {} => self.updater.check(),
+            #[cfg(windows)]
+            DesktopCommand::UpdateStatus {} => Ok(self.updater.status()),
+            #[cfg(windows)]
+            DesktopCommand::DownloadUpdate { version } => {
+                self.updater.download(&version, &self.owner.store)
+            }
+            #[cfg(windows)]
+            DesktopCommand::ApplyUpdate {
+                version,
+                desktop_pid,
+            } => {
+                self.reap()?;
+                let active = self.active.len() + self.git.len() + self.mcp.len();
+                if active > 0 {
+                    return Ok(DesktopReply::ShutdownBusy {
+                        active_tasks: active as u32,
+                    });
+                }
+                self.updater.require_ready(&version)?;
+                self.drain().map_err(unavailable)?;
+                self.owner.history.checkpoint_wal().map_err(unavailable)?;
+                self.updater.apply(desktop_pid, cancelled)?;
+                Ok(DesktopReply::Accepted {})
+            }
+            #[cfg(not(windows))]
+            DesktopCommand::CheckUpdate {}
+            | DesktopCommand::UpdateStatus {}
+            | DesktopCommand::DownloadUpdate { .. }
+            | DesktopCommand::ApplyUpdate { .. } => Err(rejected("当前平台没有可用的桌面便携包")),
             DesktopCommand::RegisterMcp { server } => {
                 self.propose_mcp(server, connection, &cancelled)
             }

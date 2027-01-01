@@ -98,6 +98,10 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 3. Open **Settings (`Ctrl+,`)** to add a provider endpoint and API key (stored via Windows DPAPI), then fetch and enable models.
 4. Add a local project folder from the sidebar to use workspace tools, diffs, and `/undo`.
 
+Windows builds with the updater check GitHub Releases at startup. Open **Settings → App updates** to check again or read available release notes. If GitHub limits anonymous API requests, Flint checks the repository’s latest stable release or, for prerelease builds, its Atom feed. No sign-in is required.
+
+Choose **Download update** to download the portable ZIP and verify it against `SHA256SUMS.txt`. When tasks and approvals finish, choose **Restart and update**. Both installed and portable copies update in place and keep local history and credentials.
+
 Right-click a workspace heading to set or clear its display alias. The folder keeps its original name. When reading earlier messages, click the down arrow to return to the latest output and resume automatic scrolling.
 
 ### Linux x86_64 & macOS arm64 (Daemon + CLI)

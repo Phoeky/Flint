@@ -1368,6 +1368,24 @@ enum ExportFormat {
   String toJson() => _wire;
 }
 
+enum UpdatePhase {
+  checking('Checking'),
+  current('Current'),
+  available('Available'),
+  downloading('Downloading'),
+  verifying('Verifying'),
+  ready('Ready'),
+  failed('Failed');
+
+  const UpdatePhase(this._wire);
+  final String _wire;
+  factory UpdatePhase.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('UpdatePhase'),
+  );
+  String toJson() => _wire;
+}
+
 sealed class DesktopCommand {
   const DesktopCommand();
   Map<String, Object?> toJson();
@@ -1380,6 +1398,10 @@ sealed class DesktopCommand {
         'PromptTemplates' => DesktopCommandPromptTemplates._decode(value),
         'SetShortcuts' => DesktopCommandSetShortcuts._decode(value),
         'ServerInfo' => DesktopCommandServerInfo._decode(value),
+        'CheckUpdate' => DesktopCommandCheckUpdate._decode(value),
+        'UpdateStatus' => DesktopCommandUpdateStatus._decode(value),
+        'DownloadUpdate' => DesktopCommandDownloadUpdate._decode(value),
+        'ApplyUpdate' => DesktopCommandApplyUpdate._decode(value),
         'Shutdown' => DesktopCommandShutdown._decode(value),
         'Sessions' => DesktopCommandSessions._decode(value),
         'SearchHistory' => DesktopCommandSearchHistory._decode(value),
@@ -1537,6 +1559,62 @@ final class DesktopCommandServerInfo extends DesktopCommand {
   }
   @override
   Map<String, Object?> toJson() => {'type': 'ServerInfo'};
+}
+
+final class DesktopCommandCheckUpdate extends DesktopCommand {
+  const DesktopCommandCheckUpdate();
+  factory DesktopCommandCheckUpdate._decode(Object? value) {
+    _object(value, const {'type'});
+    return DesktopCommandCheckUpdate();
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'CheckUpdate'};
+}
+
+final class DesktopCommandUpdateStatus extends DesktopCommand {
+  const DesktopCommandUpdateStatus();
+  factory DesktopCommandUpdateStatus._decode(Object? value) {
+    _object(value, const {'type'});
+    return DesktopCommandUpdateStatus();
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'UpdateStatus'};
+}
+
+final class DesktopCommandDownloadUpdate extends DesktopCommand {
+  final String version;
+  const DesktopCommandDownloadUpdate({required this.version});
+  factory DesktopCommandDownloadUpdate._decode(Object? value) {
+    final json = _object(value, const {'type', 'version'});
+    return DesktopCommandDownloadUpdate(version: _string(json['version']));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'DownloadUpdate',
+    'version': _string(version),
+  };
+}
+
+final class DesktopCommandApplyUpdate extends DesktopCommand {
+  final String version;
+  final int desktopPid;
+  const DesktopCommandApplyUpdate({
+    required this.version,
+    required this.desktopPid,
+  });
+  factory DesktopCommandApplyUpdate._decode(Object? value) {
+    final json = _object(value, const {'type', 'version', 'desktop_pid'});
+    return DesktopCommandApplyUpdate(
+      version: _string(json['version']),
+      desktopPid: _u32(json['desktop_pid']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ApplyUpdate',
+    'version': _string(version),
+    'desktop_pid': _u32(desktopPid),
+  };
 }
 
 final class DesktopCommandShutdown extends DesktopCommand {
@@ -3122,6 +3200,7 @@ sealed class DesktopReply {
   Map<String, Object?> toJson();
   factory DesktopReply.fromJson(Object? value) =>
       switch (_object(value)['type']) {
+        'UpdateState' => DesktopReplyUpdateState._decode(value),
         'McpServers' => DesktopReplyMcpServers._decode(value),
         'McpApproval' => DesktopReplyMcpApproval._decode(value),
         'PromptTemplates' => DesktopReplyPromptTemplates._decode(value),
@@ -3153,6 +3232,48 @@ sealed class DesktopReply {
         'Accepted' => DesktopReplyAccepted._decode(value),
         _ => _invalid('DesktopReply tag'),
       };
+}
+
+final class DesktopReplyUpdateState extends DesktopReply {
+  final UpdatePhase phase;
+  final String currentVersion;
+  final String? version;
+  final String? notes;
+  final int downloaded;
+  final int total;
+  final String? error;
+  const DesktopReplyUpdateState({
+    required this.phase,
+    required this.currentVersion,
+    this.version,
+    this.notes,
+    required this.downloaded,
+    required this.total,
+    this.error,
+  });
+  factory DesktopReplyUpdateState._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyUpdateState(
+      phase: UpdatePhase.fromJson(json['phase']),
+      currentVersion: _string(json['current_version']),
+      version: _optional(json['version'], _string),
+      notes: _optional(json['notes'], _string),
+      downloaded: _u32(json['downloaded']),
+      total: _u32(json['total']),
+      error: _optional(json['error'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'UpdateState',
+    'phase': phase.toJson(),
+    'current_version': _string(currentVersion),
+    'version': _optional(version, _string),
+    'notes': _optional(notes, _string),
+    'downloaded': _u32(downloaded),
+    'total': _u32(total),
+    'error': _optional(error, _string),
+  };
 }
 
 final class DesktopReplyMcpServers extends DesktopReply {

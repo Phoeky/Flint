@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import '../generated/protocol.dart';
 import 'primitives.dart';
 import 'tokens.dart';
+import 'updates.dart';
 
 /// Clean, airy, borderless left navigation sidebar with workspace groups,
 /// smooth `FlintAccordion` collapsing, interruptible gliding session selection
@@ -48,6 +49,8 @@ class FlintSidebar extends StatefulWidget {
     this.onRequestDeleteSession,
     this.onRequestRemoveWorkspace,
     required this.onOpenSettings,
+    this.updates,
+    this.onOpenUpdates,
     required this.onToggleTheme,
   });
 
@@ -84,6 +87,8 @@ class FlintSidebar extends StatefulWidget {
   final ValueChanged<ChatSession>? onRequestDeleteSession;
   final ValueChanged<Workspace>? onRequestRemoveWorkspace;
   final VoidCallback onOpenSettings;
+  final FlintUpdates? updates;
+  final VoidCallback? onOpenUpdates;
   final VoidCallback onToggleTheme;
 
   @override
@@ -553,6 +558,32 @@ class FlintSidebarState extends State<FlintSidebar>
               builder: (context, value, _) => _buildGroups(p),
             ),
           ),
+          if (widget.updates case final updates?)
+            ListenableBuilder(
+              listenable: updates,
+              builder: (context, _) {
+                final hint = updates.hint;
+                if (hint == null) return const SizedBox.shrink();
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                  child: FlintButton(
+                    icon: switch (updates.state?.phase) {
+                      UpdatePhase.ready => FlintGlyph.refresh,
+                      UpdatePhase.verifying => FlintGlyph.shield,
+                      _ => FlintGlyph.download,
+                    },
+                    label: hint,
+                    tooltip: '查看应用更新',
+                    tonal: true,
+                    expand: true,
+                    alignment: Alignment.centerLeft,
+                    height: 34,
+                    fontSize: 13,
+                    onPressed: widget.onOpenUpdates,
+                  ),
+                );
+              },
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
             child: Row(

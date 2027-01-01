@@ -58,12 +58,13 @@ function Invoke-ReleaseBuild {
     # Keep the caller's build environment intact, including on native failures.
     $saved = @{}
     foreach ($key in 'CARGO_ENCODED_RUSTFLAGS','CFLAGS_x86_64_pc_windows_msvc',
-                     'MSBUILDDISABLENODEREUSE','PATH','PUB_CACHE') {
+                     'MSBUILDDISABLENODEREUSE','PATH','PUB_CACHE','FLINT_RELEASE_VERSION') {
         $saved[$key] = [Environment]::GetEnvironmentVariable($key)
     }
     Push-Location -LiteralPath $RepoRoot
     try {
         Write-Host 'Building path-remapped Rust binaries (daemon and CLI)...'
+        $env:FLINT_RELEASE_VERSION = $Version
         $env:CARGO_ENCODED_RUSTFLAGS = @(
             "--remap-path-prefix=$env:USERPROFILE=/user"
             "--remap-path-prefix=$RepoRoot=/flint"

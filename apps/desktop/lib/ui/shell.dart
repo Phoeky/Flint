@@ -20,6 +20,7 @@ import 'settings.dart';
 import 'sidebar.dart';
 import 'tokens.dart';
 import 'transcript.dart';
+import 'updates.dart';
 
 /// Clean-sheet 3-pane Flint desktop workbench shell with:
 /// - Gesture-locked 0ms resize handles (`200..360` left, `260..520` right)
@@ -97,6 +98,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   int _activeFileIndex = 0;
   String? _focusChangePath;
   bool _showSettings = false;
+  bool _showUpdates = false;
+  late final _updates = FlintUpdates(
+    _exec,
+    () => _hasActiveTasks,
+    () => _confirmQuit(stopDaemon: false),
+  );
   bool _showSearchPalette = false;
   bool _hideToTray = true;
   bool _confirmingQuit = false;
@@ -219,6 +226,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   @override
   void dispose() {
     _noticeTimer?.cancel();
+    _updates.dispose();
     _windowChannel.setMethodCallHandler(null);
     for (final c in _controllers.values) {
       c.dispose();
@@ -257,7 +265,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _handleWindowCall(MethodCall call) async {
-    if (call.method != 'requestQuit' || !mounted) return;
+    if (call.method != 'requestQuit' || !mounted || _updates.applying) return;
     if (_hasActiveTasks) {
       _promptQuitConfirm(0);
       return;
@@ -343,6 +351,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         unawaited(_refreshBranch(ws.workspaceId));
       }
       unawaited(_refreshPromptTemplates(_draftWorkspace?.workspaceId));
+      _updates.check();
     } on DesktopDaemonMismatch {
       if (!mounted) return;
       setState(() {
@@ -537,8 +546,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     _springDrawer(_rightDrawer, open);
   }
 
-  void _openSettings() {
+  void _openSettings({bool updates = false}) {
     if (_showSettings) return;
+    _showUpdates = updates;
     setState(() => _showSettings = true);
     if (MediaQuery.disableAnimationsOf(context)) {
       _settingsAnim.value = 1.0;
@@ -552,7 +562,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   void _closeSettings() {
-    if (!_showSettings) return;
+    if (!_showSettings || _updates.applying) return;
     setState(() => _showSettings = false);
     if (MediaQuery.disableAnimationsOf(context)) {
       _settingsAnim.value = 0.0;
@@ -1254,6 +1264,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _send() async {
+    if (_updates.applying) return;
     final text = _composerCtrl.text;
     final prompt = text.trim();
     if (prompt.isEmpty ||
@@ -1641,6 +1652,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         onRequestRemoveWorkspace: (w) =>
                             unawaited(_removeWorkspaceNow(w)),
                         onOpenSettings: _openSettings,
+                        updates: _updates,
+                        onOpenUpdates: () => _openSettings(updates: true),
                         onToggleTheme: widget.onToggleTheme,
                       ),
                     ),
@@ -1834,6 +1847,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                       opacity: _settingsOpacity,
                       child: RepaintBoundary(
                         child: FlintSettings(
+                          key: ValueKey(_showUpdates),
+                          updates: _updates,
+                          showUpdates: _showUpdates,
                           settings: _settings,
                           dark: widget.dark,
                           onToggleTheme: widget.onToggleTheme,

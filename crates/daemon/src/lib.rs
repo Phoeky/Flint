@@ -3,6 +3,8 @@ pub mod acceptance;
 pub mod byok;
 mod code;
 mod desktop;
+#[cfg(windows)]
+pub use desktop::updater::{cleanup_updater, run_updater};
 mod history;
 mod ipc;
 pub use history::SessionHistory;

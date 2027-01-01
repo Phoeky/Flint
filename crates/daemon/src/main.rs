@@ -83,7 +83,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             })?;
             Ok(())
         }
+        #[cfg(windows)]
+        [action] if action == "apply-update" => {
+            flint_daemon::run_updater()?;
+            Ok(())
+        }
         [action] if action == "desktop-serve" => {
+            #[cfg(windows)]
+            flint_daemon::cleanup_updater();
             LocalHistoryServer::default_desktop()?.wait()?;
             Ok(())
         }

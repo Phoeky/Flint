@@ -156,8 +156,11 @@ impl SessionHistory {
                             );
                         }
                         Read::Command(command, connection, reply) => {
-                            let shutdown =
-                                matches!(command, flint_protocol::DesktopCommand::Shutdown { .. });
+                            let shutdown = matches!(
+                                command,
+                                flint_protocol::DesktopCommand::Shutdown { .. }
+                                    | flint_protocol::DesktopCommand::ApplyUpdate { .. }
+                            );
                             let mut stop = None;
                             let response =
                                 desktop.as_mut().ok_or_else(rejected).and_then(|desktop| {

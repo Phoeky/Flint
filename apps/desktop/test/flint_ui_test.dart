@@ -199,6 +199,188 @@ Future<SessionController> _pumpWorkflow(
 }
 
 void main() {
+  group('In-app updates', () {
+    DesktopReplyUpdateState snapshot(UpdatePhase phase) =>
+        DesktopReplyUpdateState(
+          currentVersion: '0.1.0-alpha',
+          version: '0.1.1-alpha',
+          notes: '改进会话恢复',
+          phase: phase,
+          total: 100,
+          downloaded: phase == UpdatePhase.downloading ? 42 : 100,
+        );
+
+    testWidgets(
+      'checks on startup and manually, downloads only on click and waits for idle restart',
+      (tester) async {
+        final calls = <DesktopCommand>[];
+        final quit = <MethodCall>[];
+        const channel = MethodChannel('flint/window');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'confirmQuit') quit.add(call);
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        var busy = true;
+        var phase = UpdatePhase.verifying;
+        await _pumpShell(tester, (cmd) async {
+          calls.add(cmd);
+          return switch (cmd) {
+            DesktopCommandSessions() => _cliSessions(),
+            DesktopCommandCheckUpdate() => snapshot(UpdatePhase.available),
+            DesktopCommandDownloadUpdate() => snapshot(UpdatePhase.downloading),
+            DesktopCommandUpdateStatus() => snapshot(phase),
+            DesktopCommandApplyUpdate() when busy =>
+              const DesktopReplyShutdownBusy(activeTasks: 1),
+            _ => const DesktopReplyAccepted(),
+          };
+        });
+        expect(calls.whereType<DesktopCommandCheckUpdate>(), hasLength(1));
+        await tester.tap(find.text('发现新版本'));
+        await tester.pumpAndSettle();
+        expect(find.text('改进会话恢复'), findsOneWidget);
+        await tester.tap(find.text('检查更新'));
+        await tester.pumpAndSettle();
+        expect(calls.whereType<DesktopCommandCheckUpdate>(), hasLength(2));
+        expect(calls.whereType<DesktopCommandDownloadUpdate>(), isEmpty);
+        expect(find.text('发现新版本  ·  100 B'), findsOneWidget);
+        await tester.tap(find.text('下载更新'));
+        await tester.pump();
+        await tester.pump();
+        expect(
+          calls.whereType<DesktopCommandDownloadUpdate>().single.version,
+          '0.1.1-alpha',
+        );
+        expect(
+          tester
+              .widget<LinearProgressIndicator>(
+                find.byType(LinearProgressIndicator),
+              )
+              .value,
+          0.42,
+        );
+        expect(find.textContaining('42 B / 100 B'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 360));
+        await tester.pump();
+        expect(find.text('正在校验并解压…'), findsOneWidget);
+        phase = UpdatePhase.ready;
+        await tester.pump(const Duration(milliseconds: 360));
+        await tester.pumpAndSettle();
+        expect(calls.whereType<DesktopCommandApplyUpdate>(), isEmpty);
+        await tester.tap(find.text('重启并更新'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('请在完成后重试'), findsOneWidget);
+        expect(quit, isEmpty);
+        busy = false;
+        await tester.tap(find.text('重启并更新'));
+        await tester.pumpAndSettle();
+        expect(
+          calls.whereType<DesktopCommandApplyUpdate>().last.version,
+          '0.1.1-alpha',
+        );
+        expect(calls.whereType<DesktopCommandShutdown>(), isEmpty);
+        expect((quit.single.arguments as Map)['stopDaemon'], false);
+      },
+    );
+
+    testWidgets(
+      'check failure is quiet and a manual retry records the last successful check',
+      (tester) async {
+        var attempts = 0;
+        await _pumpShell(tester, (cmd) async {
+          if (cmd is DesktopCommandSessions) return _cliSessions();
+          if (cmd is DesktopCommandCheckUpdate) {
+            attempts++;
+            return DesktopReplyUpdateState(
+              currentVersion: '0.1.1-alpha',
+              phase: attempts == 1 ? UpdatePhase.failed : UpdatePhase.current,
+              downloaded: 0,
+              total: 0,
+              error: attempts == 1 ? '请检查网络后重试。' : null,
+            );
+          }
+          return const DesktopReplyAccepted();
+        });
+        expect(find.text('请检查网络后重试。'), findsNothing);
+        await tester.tap(find.text('设置'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField).first, '升级');
+        await tester.pumpAndSettle();
+        expect(find.text('应用更新'), findsOneWidget);
+        await tester.tap(find.text('应用更新'));
+        await tester.pumpAndSettle();
+        expect(find.text('请检查网络后重试。'), findsOneWidget);
+        expect(find.textContaining('上次检查'), findsNothing);
+        await tester.tap(find.text('检查更新'));
+        await tester.pumpAndSettle();
+        expect(find.text('已是最新版本'), findsOneWidget);
+        expect(find.textContaining('上次检查'), findsOneWidget);
+        expect(attempts, 2);
+      },
+    );
+
+    testWidgets(
+      'a rejected restart keeps the verified package available for retry',
+      (tester) async {
+        var attempts = 0;
+        await _pumpShell(tester, (cmd) async {
+          if (cmd is DesktopCommandSessions) return _cliSessions();
+          if (cmd is DesktopCommandCheckUpdate) {
+            return snapshot(UpdatePhase.ready);
+          }
+          if (cmd is DesktopCommandApplyUpdate) {
+            attempts++;
+            throw const BackendErrorRejected(reason: '无法启动更新，请重试。');
+          }
+          return const DesktopReplyAccepted();
+        });
+        await tester.tap(find.text('更新已就绪'));
+        await tester.pumpAndSettle();
+        await tester.binding.setSurfaceSize(const Size(740, 640));
+        await tester.pumpAndSettle();
+        for (var attempt = 1; attempt <= 2; attempt++) {
+          await tester.tap(find.text('重启并更新'));
+          await tester.pumpAndSettle();
+          expect(find.text('无法启动更新，请重试。'), findsOneWidget);
+          expect(attempts, attempt);
+        }
+      },
+    );
+
+    testWidgets(
+      'local send prevents restart even before daemon task admission',
+      (tester) async {
+        final sending = Completer<DesktopReply>();
+        final calls = <DesktopCommand>[];
+        await _pumpShell(tester, (cmd) async {
+          calls.add(cmd);
+          return switch (cmd) {
+            DesktopCommandSessions() => _cliSessions(),
+            DesktopCommandCheckUpdate() => snapshot(UpdatePhase.ready),
+            DesktopCommandCreate() => sending.future,
+            _ => const DesktopReplyAccepted(),
+          };
+        });
+        await tester.enterText(find.byType(TextField).last, '执行长任务');
+        await tester.pump();
+        await tester.tap(find.byTooltip('发送 (Enter)'));
+        await tester.pump();
+        expect(calls.whereType<DesktopCommandCreate>(), hasLength(1));
+        await tester.tap(find.text('设置'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('应用更新'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('重启并更新'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('请在完成后重试'), findsOneWidget);
+        expect(calls.whereType<DesktopCommandApplyUpdate>(), isEmpty);
+        sending.complete(const DesktopReplyAccepted());
+        await tester.pumpAndSettle();
+      },
+    );
+  });
+
   for (final brightness in Brightness.values) {
     testWidgets(
       'Transcript anchor follows new output after one click ($brightness)',

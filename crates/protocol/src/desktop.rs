@@ -129,6 +129,17 @@ pub enum ExportFormat {
     Json,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdatePhase {
+    Checking,
+    Current,
+    Available,
+    Downloading,
+    Verifying,
+    Ready,
+    Failed,
+}
+
 /// Deliberately no Debug. The credential only travels toward the daemon.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
@@ -151,6 +162,15 @@ pub enum DesktopCommand {
         shortcuts: Option<Vec<ShortcutBinding>>,
     },
     ServerInfo {},
+    CheckUpdate {},
+    UpdateStatus {},
+    DownloadUpdate {
+        version: String,
+    },
+    ApplyUpdate {
+        version: String,
+        desktop_pid: u32,
+    },
     Shutdown {
         force: bool,
     },
@@ -506,6 +526,15 @@ pub struct SessionUsageTotals {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DesktopReply {
+    UpdateState {
+        phase: UpdatePhase,
+        current_version: String,
+        version: Option<String>,
+        notes: Option<String>,
+        downloaded: u32,
+        total: u32,
+        error: Option<String>,
+    },
     McpServers {
         servers: Vec<McpServer>,
     },

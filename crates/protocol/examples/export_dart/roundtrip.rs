@@ -85,6 +85,29 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     }
     cases.valid::<EventPage>(json!({"head":u64::MAX.to_string(), "events":events}))?;
     cases.valid::<DesktopCommand>(json!({"type":"ServerInfo"}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"CheckUpdate"}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"UpdateStatus"}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"DownloadUpdate","version":"0.1.1-alpha"}))?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"ApplyUpdate","version":"0.1.1-alpha","desktop_pid":42}),
+    )?;
+    cases.invalid::<DesktopCommand>(
+        json!({"type":"DownloadUpdate","version":"1.0.0","url":"https://example.invalid"}),
+    );
+    cases.invalid::<DesktopCommand>(
+        json!({"type":"ApplyUpdate","version":"1.0.0","desktop_pid":1,"force":true}),
+    );
+    for phase in [
+        "Checking",
+        "Current",
+        "Available",
+        "Downloading",
+        "Verifying",
+        "Ready",
+        "Failed",
+    ] {
+        cases.valid::<DesktopReply>(json!({"type":"UpdateState","phase":phase,"current_version":"0.1.0-alpha","version":"0.1.1-alpha","notes":"修复问题","downloaded":10,"total":20}))?;
+    }
     cases.valid::<DesktopCommand>(
         json!({"type":"GitSwitchBranch","workspace_id":1,"branch":"topic","create":true}),
     )?;

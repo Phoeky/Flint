@@ -5,8 +5,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
+import 'markdown.dart';
 import 'primitives.dart';
 import 'tokens.dart';
+import 'updates.dart';
 
 /// Full-screen borderless Settings overlay (`Esc` to close) with left vertical
 /// `FlintPillTabs` navigation, single-child `FlintFadeIn(offsetY: 0)` section
@@ -22,12 +24,16 @@ class FlintSettings extends StatefulWidget {
     this.onToggleHideToTray,
     this.workspaces = const [],
     this.reviewCommand,
+    this.updates,
+    this.showUpdates = false,
     required this.onCommand,
     required this.onSettingsUpdated,
     required this.onClose,
   });
 
   final DesktopSettings settings;
+  final FlintUpdates? updates;
+  final bool showUpdates;
   final bool dark;
   final VoidCallback onToggleTheme;
   final bool hideToTray;
@@ -69,6 +75,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       label: '常规与快捷键',
       icon: FlintGlyph.settings,
       keywords: 'general theme shortcut tray 常规 主题 快捷键 托盘 后台 关闭 退出',
+    ),
+    (
+      label: '应用更新',
+      icon: FlintGlyph.download,
+      keywords: 'update version release 检查更新 版本 升级 下载 重启',
     ),
   ];
 
@@ -173,6 +184,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void initState() {
     super.initState();
+    if (widget.showUpdates && widget.updates != null) _section = 5;
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
     _syncShortcutControllers(widget.settings.shortcuts);
@@ -604,11 +616,13 @@ class _FlintSettingsState extends State<FlintSettings> {
                           final q = value.text.trim().toLowerCase();
                           final visible = <int>[
                             for (var i = 0; i < _sections.length; i++)
-                              if (q.isEmpty ||
-                                  _sections[i].label.toLowerCase().contains(
-                                    q,
-                                  ) ||
-                                  _sections[i].keywords.contains(q))
+                              if ((i != 5 ||
+                                      widget.updates != null && q.isNotEmpty) &&
+                                  (q.isEmpty ||
+                                      _sections[i].label.toLowerCase().contains(
+                                        q,
+                                      ) ||
+                                      _sections[i].keywords.contains(q)))
                                 i,
                           ];
                           final activePos = visible.indexOf(_section);
@@ -644,6 +658,34 @@ class _FlintSettingsState extends State<FlintSettings> {
                         },
                       ),
                     ),
+                    if (widget.updates case final updates?)
+                      ListenableBuilder(
+                        listenable: _searchCtrl,
+                        builder: (context, child) =>
+                            _searchCtrl.text.trim().isEmpty
+                            ? child!
+                            : const SizedBox.shrink(),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
+                          child: ListenableBuilder(
+                            listenable: updates,
+                            builder: (context, _) => FlintButton(
+                              icon: FlintGlyph.download,
+                              label: '应用更新',
+                              tooltip: updates.hint ?? '检查更新',
+                              selected: _section == 5,
+                              tonal: updates.hint != null,
+                              expand: true,
+                              height: 38,
+                              alignment: Alignment.centerLeft,
+                              onPressed: () => setState(() {
+                                _sectionDir = 1;
+                                _section = 5;
+                              }),
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -708,6 +750,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                               1 => _buildModelsSection(p),
                               2 => _buildRoutingSection(p),
                               3 => _buildMcpSection(p),
+                              5 => _buildUpdatesSection(p, widget.updates!),
                               _ => _buildGeneralSection(p),
                             },
                           ),
@@ -721,6 +764,192 @@ class _FlintSettingsState extends State<FlintSettings> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildUpdatesSection(FlintPalette p, FlintUpdates updates) {
+    String size(int bytes) => bytes < 1024
+        ? '$bytes B'
+        : bytes < 1024 * 1024
+        ? '${(bytes / 1024).toStringAsFixed(1)} KiB'
+        : '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MiB';
+    return ListenableBuilder(
+      listenable: updates,
+      builder: (context, _) {
+        final state = updates.state;
+        final version = state?.version;
+        final phase = state?.phase;
+        final ready = phase == UpdatePhase.ready;
+        final downloading = phase == UpdatePhase.downloading;
+        final verifying = phase == UpdatePhase.verifying;
+        final checking =
+            phase == UpdatePhase.checking ||
+            (state == null && updates.message == null);
+        final checked = updates.lastChecked;
+        final title = switch (phase) {
+          UpdatePhase.current => '已是最新版本',
+          _ when checking => '正在检查更新…',
+          _ when version != null => 'Flint $version',
+          _ => '暂时无法检查更新',
+        };
+        final detail =
+            updates.message ??
+            switch (phase) {
+              UpdatePhase.current when checked != null =>
+                '上次检查  ${checked.month} 月 ${checked.day} 日  ${TimeOfDay.fromDateTime(checked).format(context)}',
+              UpdatePhase.available => '发现新版本  ·  ${size(state!.total)}',
+              UpdatePhase.downloading =>
+                '正在下载 ${(updates.progress * 100).floor()}%  ·  ${size(state!.downloaded)} / ${size(state.total)}',
+              UpdatePhase.verifying => '正在校验并解压…',
+              UpdatePhase.ready =>
+                updates.applying ? '正在重启…' : '校验通过，重启后将自动打开新版 Flint。',
+              UpdatePhase.failed => '请稍后重试。',
+              _ => null,
+            };
+        final action =
+            version != null &&
+                (ready ||
+                    phase == UpdatePhase.available ||
+                    phase == UpdatePhase.failed)
+            ? FlintButton(
+                icon: ready ? FlintGlyph.refresh : FlintGlyph.download,
+                label: ready
+                    ? '重启并更新'
+                    : phase == UpdatePhase.failed
+                    ? '重新下载'
+                    : '下载更新',
+                primary: true,
+                height: 36,
+                onPressed: !updates.canAct
+                    ? null
+                    : ready
+                    ? updates.apply
+                    : updates.download,
+              )
+            : null;
+        final summary = Row(
+          spacing: 14,
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.elevated,
+                shape: BoxShape.circle,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: FlintIcon(
+                  switch (phase) {
+                    UpdatePhase.current ||
+                    UpdatePhase.ready => FlintGlyph.check,
+                    UpdatePhase.verifying => FlintGlyph.shield,
+                    UpdatePhase.downloading ||
+                    UpdatePhase.available => FlintGlyph.download,
+                    _ => FlintGlyph.refresh,
+                  },
+                  size: 20,
+                  color: p.fg,
+                ),
+              ),
+            ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 5,
+                children: [
+                  Text(
+                    title,
+                    style: FlintText.style(
+                      size: 17,
+                      weight: FontWeight.w600,
+                      color: p.fg,
+                    ),
+                  ),
+                  if (detail != null)
+                    Text(
+                      detail,
+                      style: FlintText.style(
+                        size: 14,
+                        height: 1.45,
+                        color: p.muted,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        );
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+          children: [
+            _SectionHeader(
+              title: '应用更新',
+              subtitle: state == null
+                  ? 'Flint 桌面端'
+                  : '当前版本  ${state.currentVersion}',
+              trailing: FlintButton(
+                icon: FlintGlyph.refresh,
+                label: '检查更新',
+                tonal: true,
+                onPressed: updates.canCheck ? updates.check : null,
+              ),
+            ),
+            _SettingsCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 16,
+                children: [
+                  if (action == null)
+                    summary
+                  else
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        if (constraints.maxWidth < 460) {
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            spacing: 14,
+                            children: [summary, action],
+                          );
+                        }
+                        return Row(
+                          spacing: 16,
+                          children: [
+                            Expanded(child: summary),
+                            action,
+                          ],
+                        );
+                      },
+                    ),
+                  if (downloading || verifying)
+                    LinearProgressIndicator(
+                      value: verifying ? null : updates.progress,
+                      backgroundColor: p.divider,
+                      color: p.fg,
+                      minHeight: 4,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                ],
+              ),
+            ),
+            Text(
+              ready ? '重启会关闭当前窗口，工作区、会话记录和设置都会保留。' : '启动时自动检查更新。由你决定何时下载和重启。',
+              style: FlintText.style(size: 13, height: 1.6, color: p.muted),
+            ),
+            if (state?.notes case final notes? when notes.isNotEmpty) ...[
+              const SizedBox(height: 28),
+              Text(
+                '更新说明',
+                style: FlintText.style(
+                  size: 16,
+                  weight: FontWeight.w600,
+                  color: p.fg,
+                ),
+              ),
+              const SizedBox(height: 12),
+              SelectionArea(child: FlintMarkdown(text: notes)),
+            ],
+          ],
+        );
+      },
     );
   }
 

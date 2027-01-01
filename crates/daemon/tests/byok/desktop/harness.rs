@@ -2553,6 +2553,14 @@ fn approval_mode_switch_restores_delete_approval_and_preserves_write_guards() ->
         Err(LocalIpcError::Backend(BackendError::Rejected { reason }))
             if reason == "请先结束此会话的当前任务或审批"
     ));
+    #[cfg(windows)]
+    assert!(matches!(
+        client.command(&Command::ApplyUpdate {
+            version: "1.0.0".into(),
+            desktop_pid: std::process::id(),
+        })?,
+        Reply::ShutdownBusy { active_tasks: 1 }
+    ));
     let Reply::Sessions { sessions, .. } = client.command(&Command::Sessions {
         before: None,
         archived: None,
