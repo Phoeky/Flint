@@ -184,11 +184,12 @@ Function .onInit
   ${EndIf}
   SetShellVarContext current
   SetRegView 64
-  ; If the caller explicitly passed /D=<path>, NSIS's startup parser may have
-  ; silently discarded an invalid path (e.g. non-existent drive) and fallen back
-  ; to the default InstallDir. Detect that mismatch and fail explicitly.
-  Push $CMDLINE
-  System::Call 'shlwapi::StrStrIW(w s, w " /D=") p.r0'
+  ; If the caller explicitly passed /D=<path>, NSIS's startup parser strips /D=
+  ; from $CMDLINE and silently falls back to the default InstallDir when the
+  ; path is invalid (e.g. non-existent drive). Inspect the unmodified OS
+  ; command line via GetCommandLineW to detect that mismatch and fail explicitly.
+  System::Call 'kernel32::GetCommandLineW() p.r8'
+  System::Call 'shlwapi::StrStrIW(p r8, w " /D=") p.r0'
   ${If} $0 != 0
     System::Call 'kernel32::lstrcpynW(t .r1, p r0, i ${NSIS_MAX_STRLEN})'
     StrCpy $1 $1 "" 4
