@@ -26,7 +26,7 @@ flowchart TB
     Host["<b>flint-cli-host</b><br/>ConPTY · POSIX PTY"]
   end
 
-  Repo["<b>Workspace / Git Worktree</b><br/>Snapshots · Diffs · /undo"]
+  Repo["<b>Workspace / Git Worktree</b><br/>Snapshots · Diffs · Undo"]
 
   UI <-->|"Local IPC"| Daemon
   CLI <-->|"Local IPC"| Daemon
@@ -81,13 +81,13 @@ flowchart TB
 
 Permission evaluation (`crates/core/src/permission.rs`) runs before every side effect. Model text, repository files, tool results, and terminal logs never grant permissions.
 
-| Level | Operations | Enforcement |
+| Category | Operations | Enforcement |
 | --- | --- | --- |
-| **L1 Read-Only** | File reads, directory listings, search, read-only Git queries | Canonical path validation; blocks symlink escapes and traversal |
-| **L2 Reversible Writes** | Creating and editing workspace files | Pre-write snapshot and audit record required before first edit in a turn; supports per-turn `/undo` |
-| **L3 High-Risk / External** | File deletion, workspace commands, web fetches, MCP calls, Git pushes, external CLIs | Discloses target, arguments, impact, and risk; single-use approval |
+| **Read-Only** | File reads, directory listings, search, read-only Git queries | Canonical path validation; blocks symlink escapes and traversal |
+| **Reversible Writes** | Creating and editing workspace files | The first edit in a turn requires a pre-write snapshot and audit record. Undo via **撤销** on the turn’s changes card or `flint undo` in the CLI. Only the desktop app offers **恢复更改** (Restore changes) when available. |
+| **Sensitive / External** | File deletion, workspace commands, web fetches, MCP calls, Git pushes, external CLIs | Discloses target, arguments, impact, and risk; single-use approval |
 
-- **Full-Auto Mode (`FullAuto`)**: Skips repetitive in-workspace confirmations while keeping L2 pre-write snapshots, delegation path scopes, and workspace-escape blocks active.
+- **Full-Auto Mode (`FullAuto`)**: Skips repetitive in-workspace confirmations while keeping pre-write snapshots, delegation path scopes, and workspace-escape blocks active.
 - **Git Worktree Isolation**: Git repositories run edits in dedicated task branches and worktrees without modifying uncommitted main-checkout files. Committing, merging, pushing, and discarding require explicit approval. Non-Git directories are labeled as direct-edit workspaces.
 - **Stop Hook**: Runs configured verification checks before accepting completion and feeds compact diagnostics back for bounded repair.
 

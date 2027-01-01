@@ -1246,20 +1246,23 @@ class _FilesTab extends StatelessWidget {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () => onSelect?.call(i),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(9, 6, 4, 6),
-                          child: Text(
-                            f.title,
-                            style: FlintText.style(
-                              size: 12,
-                              weight: selected
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                              color: selected ? p.fg : p.muted,
-                              monospace: true,
+                      MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => onSelect?.call(i),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(9, 6, 4, 6),
+                            child: Text(
+                              f.title,
+                              style: FlintText.style(
+                                size: 12,
+                                weight: selected
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                                color: selected ? p.fg : p.muted,
+                                monospace: true,
+                              ),
                             ),
                           ),
                         ),

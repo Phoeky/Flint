@@ -4,12 +4,12 @@
 
 # Flint
 
-**本地 AI 编程工作台（Rust Daemon + Flutter 桌面端 + CLI）**
+**本地 AI 编程工作台（Rust + Flutter）**
 
 [English](README.md) &nbsp;|&nbsp; **简体中文**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-18181B.svg?style=flat-square)](LICENSE)
-[![Version: v0.1.0-alpha](https://img.shields.io/badge/Version-v0.1.0--alpha-18181B.svg?style=flat-square)](https://github.com/basic409/Flint/releases)
+[![Version: v0.1.1-alpha](https://img.shields.io/badge/Version-v0.1.1--alpha-18181B.svg?style=flat-square)](https://github.com/basic409/Flint/releases)
 [![Desktop: Windows x64](https://img.shields.io/badge/Desktop-Windows%20x64-18181B.svg?style=flat-square)](#快速开始)
 [![CLI: Win / Linux / macOS](https://img.shields.io/badge/CLI-Win%20%7C%20Linux%20%7C%20macOS-18181B.svg?style=flat-square)](#快速开始)
 
@@ -23,17 +23,11 @@
 
 ---
 
-**Flint** 是一款本地运行的 AI 编程工作台。会话存储、权限校验、文件快照、Git Worktree 管理、模型路由与工具调用均在独立的 **Rust Daemon**（`flint-daemon`）中执行，**Flutter 桌面端**与 **`flint` CLI** 通过本地 IPC 共享同一个后台服务。
+**Flint** 是一款本地运行的原生 AI 编程工作台。核心运行在独立的 **Rust 后台服务**（`flint-daemon`）中，**Flutter 桌面端**与 **`flint` CLI** 通过本地 IPC 共用同一实例。
 
----
-
-## 功能概览
-
-- **权限与回滚** — 后端按三级权限校验操作（只读勘察、写前快照与按轮 `/undo`、敏感操作单次审批）；Git 仓库默认在独立 Worktree 中修改代码，不覆盖主目录未提交改动。
-- **受控审批与自主执行** — 新建工作区会话默认使用「受控审批」。会话空闲时可在输入框切换模式，重启后各会话恢复各自的选择。「自主执行」减少工作区内的重复确认，保留写前快照、委派路径范围与越界拦截。
-- **多协议 BYOK** — 支持接入自定义端点与密钥，覆盖 **OpenAI Chat Completions**、**OpenAI Responses**、**Anthropic Messages** 与 **Google Gemini**，支持思考强度配置、图片附件与十进制用量统计。
-- **单模型与双模型编排** — 支持单模型直接对话与改码，也支持按会话启用「规划 + 执行」双模型协作，分别记录上下文水位与交接过程。
-- **桌面端与 CLI 共用后端** — Windows x64 桌面端与跨平台 `flint` CLI 连接同一本地服务，共享会话历史、工作区工具、MCP 服务（`stdio` / 回环 `SSE`）与审批队列。
+- **原生轻快与常驻后台** — Rust 后端配合 Flutter 桌面原生渲染；关闭窗口后任务继续在后台运行，桌面端与命令行实时共享会话与审批状态。
+- **双模型自由编排** — 除单模型直接执行外，支持按会话启用「规划 + 执行」双模型协作，分别追踪各自上下文水位与交接记录。
+- **按轮快照与 Worktree 隔离** — 修改前自动保存快照。可在该轮变更卡片上点击「撤销」，或在命令行使用 `flint undo`。撤销后如可恢复，仅桌面端提供「恢复更改」按钮。Git 项目默认在独立 Worktree 中改码，不覆盖主目录未提交改动。
 
 ---
 
@@ -57,7 +51,7 @@ flowchart TB
     Host["<b>flint-cli-host</b><br/>ConPTY · POSIX PTY"]
   end
 
-  Repo["<b>工作区 / Git Worktree</b><br/>快照 · Diff · /undo"]
+  Repo["<b>工作区 / Git Worktree</b><br/>快照 · Diff · 撤销"]
 
   UI <-->|"本地 IPC"| Daemon
   CLI <-->|"本地 IPC"| Daemon
@@ -93,10 +87,10 @@ flowchart TB
 
 ### Windows x64（桌面端 + Daemon + CLI）
 
-1. 前往 [Releases](https://github.com/basic409/Flint/releases) 下载 **`Flint-v0.1.0-alpha-windows-x64-setup.exe`**（用户级安装器）或 **`Flint-v0.1.0-alpha-windows-x64.zip`**（便携包）。
+1. 前往 [Releases](https://github.com/basic409/Flint/releases) 下载 **`Flint-v0.1.1-alpha-windows-x64-setup.exe`**（用户级安装器）或 **`Flint-v0.1.1-alpha-windows-x64.zip`**（便携包）。
 2. 启动 **Flint**，桌面端会自动启动并连接同目录的 `flint-daemon.exe`。
 3. 打开 **设置（`Ctrl+,`）** 配置厂商端点与 API Key（通过 Windows DPAPI 存储），拉取并启用模型。
-4. 在左侧栏添加本地项目目录，即可使用工作区工具、Diff 审查与按轮 `/undo`。
+4. 在左侧栏添加本地项目目录，即可使用工作区工具、审查 Diff 和按轮撤销更改。
 
 支持应用内更新的 Windows 版本会在启动时检查 GitHub Releases。打开 **设置 → 应用更新** 可再次检查或查看可用的更新说明。GitHub 限制匿名 API 请求时，稳定版会查询官方仓库的最新稳定版本，预发布版会通过仓库的 Atom 订阅源检查更新，无需登录。
 
@@ -107,8 +101,8 @@ flowchart TB
 ### Linux x86_64 与 macOS arm64（Daemon + CLI）
 
 ```bash
-tar -xzf Flint-v0.1.0-alpha-linux-x86_64-cli.tar.gz   # 或 macos-arm64-cli.tar.gz
-cd Flint-v0.1.0-alpha-linux-x86_64-cli
+tar -xzf Flint-v0.1.1-alpha-linux-x86_64-cli.tar.gz   # 或 macos-arm64-cli.tar.gz
+cd Flint-v0.1.1-alpha-linux-x86_64-cli
 ./install.sh                                          # 安装至 ~/.local/bin
 flint-daemon desktop-serve &
 flint status

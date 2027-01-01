@@ -780,7 +780,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       fontSize: 12,
                     ),
                     FlintButton(
-                      label: '发起 L3 推送审批',
+                      label: '发起推送审批',
                       primary: true,
                       height: 30,
                       fontSize: 12,

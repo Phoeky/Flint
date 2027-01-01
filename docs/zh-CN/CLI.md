@@ -84,7 +84,7 @@ echo "定位并修复单测失败" | flint send chat-1 --planner --full-auto --t
 
 | 命令 | 说明 |
 | --- | --- |
-| `flint approve <SESSION> <TASK_ID> <REQUEST_ID> --allow-once \| --deny` | 核对目标、操作与风险后，单次允许或拒绝 L3 审批 |
+| `flint approve <SESSION> <TASK_ID> <REQUEST_ID> --allow-once \| --deny` | 核对目标、操作与风险后，单次允许或拒绝审批请求 |
 | `flint changes <SESSION> [--before N]` | 查看文件变更清单、Diff 与关联 Worktree |
 | `flint check-worktree <SESSION> <TURN_ID>` | 核对工作树文件是否与原生编辑记录一致 |
 | `flint undo <SESSION> <TURN_ID> [--confirm]` | 默认预览受影响文件；加 `--confirm` 按轮快照无损回滚 |

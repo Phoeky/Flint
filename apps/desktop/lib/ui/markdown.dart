@@ -524,6 +524,17 @@ Widget _inlineText(
   TextStyle base,
   FlintPalette p,
 ) {
+  return Text.rich(
+    TextSpan(style: base, children: _parseInline(context, text, base, p)),
+  );
+}
+
+List<InlineSpan> _parseInline(
+  BuildContext context,
+  String text,
+  TextStyle base,
+  FlintPalette p,
+) {
   final spans = <InlineSpan>[];
   var i = 0;
   final plain = StringBuffer();
@@ -541,16 +552,17 @@ Widget _inlineText(
       if (end > i + 1) {
         flush();
         final dark = Theme.of(context).brightness == Brightness.dark;
-        // Translucent fill so Flutter's selection highlight painted underneath
-        // remains clearly visible when selecting text across inline code.
+        // Narrow no-break spaces keep left/right padding symmetric even before
+        // CJK punctuation or line wraps, while keeping selection seamless.
         spans.add(
           TextSpan(
-            text: ' ${text.substring(i + 1, end)} ',
+            text: '\u202F${text.substring(i + 1, end)}\u202F',
             style: base.copyWith(
               fontFamily: FlintText.mono,
               fontFamilyFallback: FlintText.monoFallback,
               fontSize: (base.fontSize ?? 14) - 1,
-              backgroundColor: p.fg.withValues(alpha: dark ? 0.11 : 0.07),
+              fontWeight: FontWeight.w500,
+              backgroundColor: p.fg.withValues(alpha: dark ? 0.075 : 0.04),
             ),
           ),
         );
@@ -562,12 +574,18 @@ Widget _inlineText(
       final end = text.indexOf('**', i + 2);
       if (end > i + 2) {
         flush();
-        spans.add(
-          TextSpan(
-            text: text.substring(i + 2, end),
-            style: base.copyWith(fontWeight: FontWeight.w600),
-          ),
-        );
+        final inner = text.substring(i + 2, end);
+        final boldStyle = base.copyWith(fontWeight: FontWeight.w600);
+        if (inner.contains('`')) {
+          spans.add(
+            TextSpan(
+              style: boldStyle,
+              children: _parseInline(context, inner, boldStyle, p),
+            ),
+          );
+        } else {
+          spans.add(TextSpan(text: inner, style: boldStyle));
+        }
         i = end + 2;
         continue;
       }
@@ -626,7 +644,7 @@ Widget _inlineText(
     i++;
   }
   flush();
-  return Text.rich(TextSpan(style: base, children: spans));
+  return spans;
 }
 
 (int, String)? _parseHeading(String line) {
@@ -799,7 +817,7 @@ class FlintDiffView extends StatelessWidget {
                   ? constraints.maxWidth
                   : 0.0;
               return SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(vertical: 6),
+                padding: const EdgeInsets.only(bottom: 6),
                 child: SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: ConstrainedBox(

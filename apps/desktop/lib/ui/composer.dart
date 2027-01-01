@@ -176,6 +176,8 @@ class _PasteAction extends Action<PasteTextIntent> {
 class _FlintComposerState extends State<FlintComposer> {
   bool _focused = false;
   bool _pasting = false;
+  List<PendingQuote> _lastQuotes = const [];
+  List<PendingImage> _lastImages = const [];
   late final _pasteAction = _PasteAction(_paste);
   bool get _blocked =>
       widget.syncing || widget.sending || widget.onResync != null;
@@ -183,12 +185,23 @@ class _FlintComposerState extends State<FlintComposer> {
   @override
   void initState() {
     super.initState();
+    _syncCachedAttachments();
     widget.focusNode.addListener(_syncFocus);
+  }
+
+  void _syncCachedAttachments() {
+    if (widget.attachedQuotes.isNotEmpty) {
+      _lastQuotes = widget.attachedQuotes;
+    }
+    if (!widget.useCli && widget.attachedImages.isNotEmpty) {
+      _lastImages = widget.attachedImages;
+    }
   }
 
   @override
   void didUpdateWidget(FlintComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _syncCachedAttachments();
     if (oldWidget.focusNode != widget.focusNode) {
       oldWidget.focusNode.removeListener(_syncFocus);
       widget.focusNode.addListener(_syncFocus);
@@ -427,21 +440,23 @@ class _FlintComposerState extends State<FlintComposer> {
                     color: _focused ? p.elevated : p.surface,
                     borderRadius: BorderRadius.circular(18),
                   ),
-                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 10,
                     children: [
                       FlintAccordion(
                         expanded: widget.attachedQuotes.isNotEmpty,
                         child: Padding(
-                          padding: const EdgeInsets.only(bottom: 4),
+                          padding: const EdgeInsets.only(bottom: 8),
                           child: Wrap(
                             spacing: 6,
                             runSpacing: 6,
                             children: [
-                              for (final q in widget.attachedQuotes)
+                              for (final q
+                                  in widget.attachedQuotes.isNotEmpty
+                                      ? widget.attachedQuotes
+                                      : _lastQuotes)
                                 _QuotePillChip(
                                   key: ValueKey('quote-chip-${q.id}'),
                                   quote: q,
@@ -457,15 +472,21 @@ class _FlintComposerState extends State<FlintComposer> {
                         expanded:
                             !widget.useCli && widget.attachedImages.isNotEmpty,
                         child: Padding(
-                          padding: const EdgeInsets.only(bottom: 2),
+                          padding: const EdgeInsets.fromLTRB(0, 6, 6, 8),
                           child: Wrap(
                             spacing: 8,
                             runSpacing: 8,
                             children: [
-                              for (final img in widget.attachedImages)
+                              for (final img
+                                  in (!widget.useCli &&
+                                          widget.attachedImages.isNotEmpty)
+                                      ? widget.attachedImages
+                                      : _lastImages)
                                 _ImageThumbChip(
                                   key: ValueKey('img-thumb-${img.id}'),
                                   image: img,
+                                  onPreview: () =>
+                                      _showImagePreview(context, img),
                                   onRemove: widget.onRemoveImage == null
                                       ? null
                                       : () => widget.onRemoveImage!(img.id),
@@ -506,15 +527,16 @@ class _FlintComposerState extends State<FlintComposer> {
                                 ),
                                 contentPadding: const EdgeInsets.fromLTRB(
                                   6,
+                                  2,
+                                  6,
                                   4,
-                                  6,
-                                  6,
                                 ),
                               ),
                             ),
                           ),
                         ),
                       ),
+                      const SizedBox(height: 10),
                       Row(
                         crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
@@ -1636,17 +1658,20 @@ class _ImageThumbChip extends StatelessWidget {
   const _ImageThumbChip({
     super.key,
     required this.image,
+    required this.onPreview,
     required this.onRemove,
   });
 
   final PendingImage image;
+  final VoidCallback onPreview;
   final VoidCallback? onRemove;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return Tooltip(
-      message: '${image.name} (${(image.bytes.length / 1024).ceil()} KiB)',
+      message:
+          '${image.name} (${(image.bytes.length / 1024).ceil()} KiB) · 点击预览',
       waitDuration: const Duration(milliseconds: 500),
       child: SizedBox(
         width: 56,
@@ -1655,19 +1680,32 @@ class _ImageThumbChip extends StatelessWidget {
           clipBehavior: Clip.none,
           children: [
             Positioned.fill(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: ColoredBox(
-                  color: p.hover,
-                  child: Image.memory(
-                    image.bytes,
-                    fit: BoxFit.cover,
-                    cacheWidth: 112,
-                    errorBuilder: (_, _, _) => Center(
-                      child: FlintIcon(
-                        FlintGlyph.image,
-                        size: 20,
-                        color: p.muted,
+              child: GestureDetector(
+                onTap: onPreview,
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: DecoratedBox(
+                    position: DecorationPosition.foreground,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: p.fg.withValues(alpha: 0.1)),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: ColoredBox(
+                        color: p.hover,
+                        child: Image.memory(
+                          image.bytes,
+                          fit: BoxFit.cover,
+                          cacheWidth: 112,
+                          errorBuilder: (_, _, _) => Center(
+                            child: FlintIcon(
+                              FlintGlyph.image,
+                              size: 20,
+                              color: p.muted,
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -1676,8 +1714,8 @@ class _ImageThumbChip extends StatelessWidget {
             ),
             if (onRemove != null)
               Positioned(
-                top: -4,
-                right: -4,
+                top: -5,
+                right: -5,
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: onRemove,
@@ -1689,6 +1727,7 @@ class _ImageThumbChip extends StatelessWidget {
                       decoration: BoxDecoration(
                         color: p.fg,
                         shape: BoxShape.circle,
+                        border: Border.all(color: p.surface, width: 1.5),
                       ),
                       alignment: Alignment.center,
                       child: FlintIcon(FlintGlyph.close, size: 10, color: p.bg),
@@ -1701,4 +1740,83 @@ class _ImageThumbChip extends StatelessWidget {
       ),
     );
   }
+}
+
+void _showImagePreview(BuildContext context, PendingImage image) {
+  final p = FlintPalette.of(context);
+  unawaited(
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.72),
+      builder: (dialogContext) => Dialog(
+        key: const ValueKey('image-preview-dialog'),
+        backgroundColor: p.bg,
+        elevation: 0,
+        insetPadding: const EdgeInsets.all(32),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: p.divider),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 880, maxHeight: 680),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 12, 12, 12),
+                child: Row(
+                  spacing: 12,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${image.name} · ${(image.bytes.length / 1024).ceil()} KiB',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 13,
+                          weight: FontWeight.w500,
+                          color: p.fg,
+                          monospace: true,
+                        ),
+                      ),
+                    ),
+                    FlintButton(
+                      icon: FlintGlyph.close,
+                      tooltip: '关闭预览 (Esc)',
+                      circular: true,
+                      height: 30,
+                      iconSize: 15,
+                      onPressed: () => Navigator.of(dialogContext).pop(),
+                    ),
+                  ],
+                ),
+              ),
+              ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
+              Flexible(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: InteractiveViewer(
+                    minScale: 0.5,
+                    maxScale: 4.0,
+                    child: Center(
+                      child: Image.memory(
+                        image.bytes,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, _, _) => FlintIcon(
+                          FlintGlyph.image,
+                          size: 32,
+                          color: p.muted,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
 }

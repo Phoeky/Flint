@@ -4,12 +4,12 @@
 
 # Flint
 
-**Local AI Coding Workbench (Rust Daemon + Flutter Desktop + CLI)**
+**Native AI Coding Workbench (Rust + Flutter)**
 
 **English** &nbsp;|&nbsp; [简体中文](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-18181B.svg?style=flat-square)](LICENSE)
-[![Version: v0.1.0-alpha](https://img.shields.io/badge/Version-v0.1.0--alpha-18181B.svg?style=flat-square)](https://github.com/basic409/Flint/releases)
+[![Version: v0.1.1-alpha](https://img.shields.io/badge/Version-v0.1.1--alpha-18181B.svg?style=flat-square)](https://github.com/basic409/Flint/releases)
 [![Desktop: Windows x64](https://img.shields.io/badge/Desktop-Windows%20x64-18181B.svg?style=flat-square)](#quick-start)
 [![CLI: Win / Linux / macOS](https://img.shields.io/badge/CLI-Win%20%7C%20Linux%20%7C%20macOS-18181B.svg?style=flat-square)](#quick-start)
 
@@ -23,17 +23,11 @@
 
 ---
 
-**Flint** is a local AI coding workbench. Session storage, permission checks, file snapshots, Git worktree management, model routing, and tool execution run inside a standalone **Rust daemon** (`flint-daemon`), shared by a **Flutter Desktop** client and a **`flint` CLI** over local IPC.
+**Flint** is a native AI coding workbench backed by a standalone **Rust daemon** (`flint-daemon`), shared by a **Flutter Desktop** client and a **`flint` CLI** over local IPC.
 
----
-
-## Overview
-
-- **Permissions & Rollback** — Three-tier backend checks (read-only inspection, pre-write snapshots with per-turn `/undo`, and single-use approval for sensitive operations). Git repositories run code edits in isolated worktrees without overwriting uncommitted edits in the main checkout.
-- **Supervised & Full-Auto Modes** — New workspace chats default to **Supervised**. Switch modes in the composer while the chat is idle. Each chat remembers its choice across restarts. **Full-Auto** reduces in-workspace prompts while retaining pre-write snapshots, delegation scopes, and workspace boundaries.
-- **Multi-Protocol BYOK** — Connect your own endpoints and keys for **OpenAI Chat Completions**, **OpenAI Responses**, **Anthropic Messages**, and **Google Gemini**, with reasoning effort controls, image attachments, and decimal usage accounting.
-- **Single-Model & Planner–Executor Mode** — Run a single model directly, or enable per-session Planner + Executor orchestration with separate context meters and handoff logs.
-- **Shared Daemon Across Desktop & CLI** — The Windows desktop app and the cross-platform `flint` CLI attach to the same local daemon, sharing sessions, workspace tools, MCP servers (`stdio` / loopback `SSE`), and approvals.
+- **Native Desktop & Resident Daemon** — Rust backend paired with native Flutter rendering; tasks continue in the background when the window closes, and desktop and CLI share live session state.
+- **Planner–Executor Orchestration** — Run a single model directly or pair separate Planner and Executor models per session with independent context meters and handoff tracking.
+- **Turn Snapshots & Worktree Isolation** — Use **撤销** (Undo) on a turn’s changes card or run `flint undo` in the CLI. Only the desktop app offers **恢复更改** (Restore changes) when a restore is available. Git edits run in isolated worktrees to protect uncommitted changes in the main checkout.
 
 ---
 
@@ -57,7 +51,7 @@ flowchart TB
     Host["<b>flint-cli-host</b><br/>ConPTY · POSIX PTY"]
   end
 
-  Repo["<b>Workspace / Git Worktree</b><br/>Snapshots · Diffs · /undo"]
+  Repo["<b>Workspace / Git Worktree</b><br/>Snapshots · Diffs · Undo"]
 
   UI <-->|"Local IPC"| Daemon
   CLI <-->|"Local IPC"| Daemon
@@ -93,10 +87,10 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Windows x64 (Desktop + Daemon + CLI)
 
-1. Download **`Flint-v0.1.0-alpha-windows-x64-setup.exe`** (per-user installer) or **`Flint-v0.1.0-alpha-windows-x64.zip`** (portable) from [Releases](https://github.com/basic409/Flint/releases).
+1. Download **`Flint-v0.1.1-alpha-windows-x64-setup.exe`** (per-user installer) or **`Flint-v0.1.1-alpha-windows-x64.zip`** (portable) from [Releases](https://github.com/basic409/Flint/releases).
 2. Launch **Flint** — it starts and connects to the bundled `flint-daemon.exe`.
 3. Open **Settings (`Ctrl+,`)** to add a provider endpoint and API key (stored via Windows DPAPI), then fetch and enable models.
-4. Add a local project folder from the sidebar to use workspace tools, diffs, and `/undo`.
+4. Add a local project folder from the sidebar to use workspace tools, review diffs, and undo changes by turn.
 
 Windows builds with the updater check GitHub Releases at startup. Open **Settings → App updates** to check again or read available release notes. If GitHub limits anonymous API requests, Flint checks the repository’s latest stable release or, for prerelease builds, its Atom feed. No sign-in is required.
 
@@ -107,8 +101,8 @@ Right-click a workspace heading to set or clear its display alias. The folder ke
 ### Linux x86_64 & macOS arm64 (Daemon + CLI)
 
 ```bash
-tar -xzf Flint-v0.1.0-alpha-linux-x86_64-cli.tar.gz   # or macos-arm64-cli.tar.gz
-cd Flint-v0.1.0-alpha-linux-x86_64-cli
+tar -xzf Flint-v0.1.1-alpha-linux-x86_64-cli.tar.gz   # or macos-arm64-cli.tar.gz
+cd Flint-v0.1.1-alpha-linux-x86_64-cli
 ./install.sh                                          # installs into ~/.local/bin
 flint-daemon desktop-serve &
 flint status

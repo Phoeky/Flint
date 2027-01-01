@@ -222,7 +222,8 @@ void main() {
       expect(tester.getRect(pill), tester.getRect(_tabSurface('常规与快捷键')));
       await mouse.moveTo(tester.getCenter(find.text('暗色外观')));
       await tester.pumpAndSettle();
-      expect(_fillBehind(find.text('暗色外观'), p.popover), findsWidgets);
+      expect(_fillBehind(find.text('暗色外观'), p.surface), findsWidgets);
+      expect(_fillBehind(find.text('暗色外观'), p.popover), findsNothing);
       final search = find.byType(TextField).first;
       await mouse.moveTo(tester.getCenter(search));
       await tester.enterText(search, '模型');
