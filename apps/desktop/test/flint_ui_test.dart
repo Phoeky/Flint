@@ -4705,8 +4705,97 @@ void main() {
     },
   );
 
+  testWidgets('Bold text keeps its weight around inline code', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildFlintTheme(Brightness.light),
+        home: const Scaffold(
+          body: FlintMarkdown(text: '已完成 **修复 `postMessage` 逻辑**。'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final root = tester
+        .widgetList<Text>(find.byType(Text))
+        .map((text) => text.textSpan)
+        .whereType<TextSpan>()
+        .singleWhere((span) => span.toPlainText().contains('postMessage'));
+    final weights = <String, FontWeight?>{};
+    void collect(TextSpan span, FontWeight? inherited) {
+      final weight = span.style?.fontWeight ?? inherited;
+      if (span.text case final text?) weights[text] = weight;
+      for (final child
+          in span.children?.whereType<TextSpan>() ?? const <TextSpan>[]) {
+        collect(child, weight);
+      }
+    }
+
+    collect(root, null);
+    expect(weights['修复 '], FontWeight.w600);
+    expect(weights[' 逻辑'], FontWeight.w600);
+    expect(weights['\u202FpostMessage\u202F'], FontWeight.w500);
+  });
+
   testWidgets(
-    'User turn ruler shows hover preview, small upward scroll stops auto-follow, and inline bold+code renders cleanly',
+    'User turn ruler aligns unmounted turns across uneven reply heights',
+    (tester) async {
+      final ctrl = _makeController();
+      addTearDown(ctrl.dispose);
+      ctrl.synchronize(
+        HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            for (var i = 36; i >= 1; i--)
+              HistoryTurn(
+                number: i,
+                userText: '目标问题 $i',
+                assistantText: i == 28 || i == 36 ? '长回复\n' * 140 : '短回复',
+                askState: AskState.answered,
+                artifacts: const [],
+              ),
+          ],
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: FlintTranscript(session: ctrl, bottomPadding: 80),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final ruler = tester.getRect(
+        find.byKey(const ValueKey('user-turn-ruler')),
+      );
+      final top = tester.getTopLeft(find.byType(ListView).first).dy;
+      expect(find.text('目标问题 16'), findsNothing);
+      Offset tick(int number) => Offset(
+        ruler.center.dx,
+        ruler.top + (number - 0.5) * ruler.height / 36,
+      );
+      for (final number in [16, 36, 30, 2]) {
+        await tester.tapAt(tick(number));
+        await tester.pumpAndSettle();
+        final prompt = find.text('目标问题 $number');
+        expect(prompt, findsOneWidget);
+        // The message starts at the viewport edge, with 11 px inside the bubble.
+        expect(tester.getTopLeft(prompt).dy, closeTo(top + 11, 1));
+      }
+
+      // A pending correction from the first click must not override the second.
+      await tester.tapAt(tick(3));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 30));
+      await tester.tapAt(tick(24));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(find.text('目标问题 24')).dy, closeTo(top + 11, 1));
+      expect(find.byType(SnackBar), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'User turn ruler shows hover preview and small upward scroll pauses live output',
     (tester) async {
       final ctrl = _makeController();
       addTearDown(ctrl.dispose);
@@ -4718,8 +4807,8 @@ void main() {
               HistoryTurn(
                 number: i,
                 userText: '第 $i 轮标题\n检查 `src/app_$i.ts` 的状态',
-                assistantText: '已完成 **修复 `postMessage` 逻辑**。\n${'详情行\n' * 8}',
-                askState: AskState.answered,
+                assistantText: i == 10 ? '' : '详情行\n' * 8,
+                askState: i == 10 ? AskState.streaming : AskState.answered,
                 taskId: 't-$i',
                 turnId: 'turn-$i',
                 artifacts: const [],
@@ -4728,6 +4817,19 @@ void main() {
         ),
       );
       ctrl.setCaughtUp(true);
+      void append(int seq, String text) {
+        ctrl.accept(
+          _evt(
+            's-1',
+            seq,
+            PayloadTextDelta(text: text),
+            taskId: 't-10',
+            turnId: 'turn-10',
+          ),
+        );
+      }
+
+      append(1, '正在输出\n' * 10);
 
       await tester.binding.setSurfaceSize(const Size(1000, 720));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -4739,7 +4841,8 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
       // 1. User turn ruler is visible and shows a border-only preview on hover.
       final ruler = find.byKey(const ValueKey('user-turn-ruler'));
@@ -4752,7 +4855,8 @@ void main() {
       await mouse.addPointer(location: Offset.zero);
       final rect = tester.getRect(ruler);
       await mouse.moveTo(Offset(rect.center.dx, rect.top + 4));
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
       final preview = find.byKey(const ValueKey('user-turn-ruler-preview'));
       expect(preview, findsOneWidget);
       final previewDec =
@@ -4770,9 +4874,27 @@ void main() {
       pos.jumpTo((pos.maxScrollExtent - 50).clamp(0.0, pos.maxScrollExtent));
       await tester.pump();
       expect(pos.extentAfter, closeTo(50, 1.0));
-      ctrl.accept(_evt('s-1', 99, const PayloadTextDelta(text: '新输出\n')));
+      final before = pos.maxScrollExtent;
+      final heldAt = pos.pixels;
+      append(2, '新输出\n');
       await tester.pump();
-      expect(pos.extentAfter, greaterThanOrEqualTo(49));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(pos.maxScrollExtent, greaterThan(before));
+      expect(pos.pixels, closeTo(heldAt, 1));
+      expect(pos.extentAfter, inInclusiveRange(50, 120));
+      final unread = find.bySemanticsLabel('有新消息');
+      expect(unread, findsOneWidget);
+      pos.jumpTo(pos.maxScrollExtent - 2);
+      await tester.pump();
+      expect(unread, findsOneWidget);
+      pos.jumpTo(pos.maxScrollExtent);
+      await tester.pump();
+      expect(unread, findsNothing);
+      append(3, '继续输出\n');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(pos.extentAfter, 0);
     },
   );
 }

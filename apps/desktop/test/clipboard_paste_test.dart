@@ -272,6 +272,33 @@ void main() {
   );
 
   testWidgets(
+    'Image preview closes on Escape and outside click without dropping the draft',
+    (tester) async {
+      final clip = _Clipboard();
+      await clip.mount(tester);
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+      final image = _composer(tester).attachedImages.single;
+      final thumb = find.byKey(ValueKey('img-thumb-${image.id}'));
+      final preview = find.byKey(const ValueKey('image-preview-dialog'));
+      for (final escape in [true, false]) {
+        await tester.tap(thumb);
+        await tester.pumpAndSettle();
+        expect(preview, findsOneWidget);
+        expect(tester.widget<Dialog>(preview).elevation, 0);
+        if (escape) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        } else {
+          await tester.tapAt(const Offset(8, 8));
+        }
+        await tester.pumpAndSettle();
+        expect(preview, findsNothing);
+        expect(_composer(tester).attachedImages.single.id, image.id);
+      }
+    },
+    variant: windows,
+  );
+
+  testWidgets(
     'no image delegates once to Flutter selection replacement and undo',
     (tester) async {
       final clip = _Clipboard()

@@ -27,7 +27,7 @@
 
 - **Native Desktop & Resident Daemon** — Rust backend paired with native Flutter rendering; tasks continue in the background when the window closes, and desktop and CLI share live session state.
 - **Planner–Executor Orchestration** — Run a single model directly or pair separate Planner and Executor models per session with independent context meters and handoff tracking.
-- **Turn Snapshots, `/undo` / `/redo` & Worktree Isolation** — Pre-write snapshots enable two-way per-turn rollback, while Git repositories run edits in isolated worktrees without touching uncommitted main-checkout files.
+- **Turn Snapshots & Worktree Isolation** — Use **撤销** (Undo) on a turn’s changes card or run `flint undo` in the CLI. Only the desktop app offers **恢复更改** (Restore changes) when a restore is available. Git edits run in isolated worktrees to protect uncommitted changes in the main checkout.
 
 ---
 
@@ -51,7 +51,7 @@ flowchart TB
     Host["<b>flint-cli-host</b><br/>ConPTY · POSIX PTY"]
   end
 
-  Repo["<b>Workspace / Git Worktree</b><br/>Snapshots · Diffs · /undo"]
+  Repo["<b>Workspace / Git Worktree</b><br/>Snapshots · Diffs · Undo"]
 
   UI <-->|"Local IPC"| Daemon
   CLI <-->|"Local IPC"| Daemon
@@ -90,7 +90,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 1. Download **`Flint-v0.1.1-alpha-windows-x64-setup.exe`** (per-user installer) or **`Flint-v0.1.1-alpha-windows-x64.zip`** (portable) from [Releases](https://github.com/basic409/Flint/releases).
 2. Launch **Flint** — it starts and connects to the bundled `flint-daemon.exe`.
 3. Open **Settings (`Ctrl+,`)** to add a provider endpoint and API key (stored via Windows DPAPI), then fetch and enable models.
-4. Add a local project folder from the sidebar to use workspace tools, diffs, and `/undo`.
+4. Add a local project folder from the sidebar to use workspace tools, review diffs, and undo changes by turn.
 
 Windows builds with the updater check GitHub Releases at startup. Open **Settings → App updates** to check again or read available release notes. If GitHub limits anonymous API requests, Flint checks the repository’s latest stable release or, for prerelease builds, its Atom feed. No sign-in is required.
 

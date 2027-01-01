@@ -27,7 +27,7 @@
 
 - **原生轻快与常驻后台** — Rust 后端配合 Flutter 桌面原生渲染；关闭窗口后任务继续在后台运行，桌面端与命令行实时共享会话与审批状态。
 - **双模型自由编排** — 除单模型直接执行外，支持按会话启用「规划 + 执行」双模型协作，分别追踪各自上下文水位与交接记录。
-- **按轮快照双向回滚与 Worktree 隔离** — 修改前自动留存快照，支持按轮 `/undo` 与 `/redo`；Git 项目默认在独立 Worktree 中改码，不覆盖主目录未提交改动。
+- **按轮快照与 Worktree 隔离** — 修改前自动保存快照。可在该轮变更卡片上点击「撤销」，或在命令行使用 `flint undo`。撤销后如可恢复，仅桌面端提供「恢复更改」按钮。Git 项目默认在独立 Worktree 中改码，不覆盖主目录未提交改动。
 
 ---
 
@@ -51,7 +51,7 @@ flowchart TB
     Host["<b>flint-cli-host</b><br/>ConPTY · POSIX PTY"]
   end
 
-  Repo["<b>工作区 / Git Worktree</b><br/>快照 · Diff · /undo"]
+  Repo["<b>工作区 / Git Worktree</b><br/>快照 · Diff · 撤销"]
 
   UI <-->|"本地 IPC"| Daemon
   CLI <-->|"本地 IPC"| Daemon
@@ -90,7 +90,7 @@ flowchart TB
 1. 前往 [Releases](https://github.com/basic409/Flint/releases) 下载 **`Flint-v0.1.1-alpha-windows-x64-setup.exe`**（用户级安装器）或 **`Flint-v0.1.1-alpha-windows-x64.zip`**（便携包）。
 2. 启动 **Flint**，桌面端会自动启动并连接同目录的 `flint-daemon.exe`。
 3. 打开 **设置（`Ctrl+,`）** 配置厂商端点与 API Key（通过 Windows DPAPI 存储），拉取并启用模型。
-4. 在左侧栏添加本地项目目录，即可使用工作区工具、Diff 审查与按轮 `/undo`。
+4. 在左侧栏添加本地项目目录，即可使用工作区工具、审查 Diff 和按轮撤销更改。
 
 支持应用内更新的 Windows 版本会在启动时检查 GitHub Releases。打开 **设置 → 应用更新** 可再次检查或查看可用的更新说明。GitHub 限制匿名 API 请求时，稳定版会查询官方仓库的最新稳定版本，预发布版会通过仓库的 Atom 订阅源检查更新，无需登录。
 

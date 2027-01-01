@@ -26,7 +26,7 @@ flowchart TB
     Host["<b>flint-cli-host</b><br/>ConPTY · POSIX PTY"]
   end
 
-  Repo["<b>Workspace / Git Worktree</b><br/>Snapshots · Diffs · /undo"]
+  Repo["<b>Workspace / Git Worktree</b><br/>Snapshots · Diffs · Undo"]
 
   UI <-->|"Local IPC"| Daemon
   CLI <-->|"Local IPC"| Daemon
@@ -84,7 +84,7 @@ Permission evaluation (`crates/core/src/permission.rs`) runs before every side e
 | Category | Operations | Enforcement |
 | --- | --- | --- |
 | **Read-Only** | File reads, directory listings, search, read-only Git queries | Canonical path validation; blocks symlink escapes and traversal |
-| **Reversible Writes** | Creating and editing workspace files | Pre-write snapshot and audit record required before first edit in a turn; supports per-turn `/undo` and `/redo` |
+| **Reversible Writes** | Creating and editing workspace files | The first edit in a turn requires a pre-write snapshot and audit record. Undo via **撤销** on the turn’s changes card or `flint undo` in the CLI. Only the desktop app offers **恢复更改** (Restore changes) when available. |
 | **Sensitive / External** | File deletion, workspace commands, web fetches, MCP calls, Git pushes, external CLIs | Discloses target, arguments, impact, and risk; single-use approval |
 
 - **Full-Auto Mode (`FullAuto`)**: Skips repetitive in-workspace confirmations while keeping pre-write snapshots, delegation path scopes, and workspace-escape blocks active.

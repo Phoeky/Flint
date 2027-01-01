@@ -135,11 +135,11 @@ enum _JumpState { hidden, visible, unread }
 
 class _FlintTranscriptState extends State<FlintTranscript> {
   static const _jumpThreshold = 120.0;
-  static const _followThreshold = 6.0;
   final _scroll = ScrollController();
   final _jump = ValueNotifier(_JumpState.hidden);
   bool _follow = true;
   bool _returning = false;
+  int _navigationId = 0;
   String _selectedText = '';
   int? _lastHead;
   final Map<int, GlobalKey> _turnKeys = {};
@@ -167,6 +167,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
       oldWidget.session.streamRevision.removeListener(_onStream);
       _follow = true;
       _returning = false;
+      _navigationId++;
       _turnKeys.clear();
       _jump.value = _JumpState.hidden;
       _watchSession();
@@ -186,12 +187,13 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   void _onScroll() {
     if (!_scroll.hasClients || _returning) return;
     final pos = _scroll.position;
-    _follow = pos.extentAfter <= _followThreshold;
-    final nearBottom = pos.extentAfter <= _jumpThreshold;
-    if (nearBottom) {
+    _follow = pos.extentAfter == 0;
+    if (_follow) {
       _jump.value = _JumpState.hidden;
-    } else if (_jump.value == _JumpState.hidden) {
-      _jump.value = _JumpState.visible;
+    } else if (_jump.value != _JumpState.unread) {
+      _jump.value = pos.extentAfter > _jumpThreshold
+          ? _JumpState.visible
+          : _JumpState.hidden;
     }
     if (pos.pixels <= 140 && widget.session.status == SessionStatus.online) {
       unawaited(widget.session.older());
@@ -200,68 +202,76 @@ class _FlintTranscriptState extends State<FlintTranscript> {
 
   Future<void> _jumpToTurn(int offset, int count, int turnNumber) async {
     if (!_scroll.hasClients || count <= 0) return;
-    final isLast = offset >= count - 1;
-    if (isLast) {
-      await _returnToBottom();
-      return;
-    }
+    final id = ++_navigationId;
+    bool active() => mounted && id == _navigationId && _scroll.hasClients;
     _follow = false;
     _returning = true;
     final reduced = MediaQuery.disableAnimationsOf(context);
     try {
-      final existingCtx = _turnKeys[turnNumber]?.currentContext;
-      if (existingCtx != null && existingCtx.mounted) {
-        await _ensureTurnAtTop(
-          existingCtx,
-          duration: reduced ? Duration.zero : FlintMotion.fast,
-        );
-        return;
-      }
-      final maxExtent = _scroll.position.maxScrollExtent;
+      // Start with the ordinal estimate. Once the list lays out, the mounted
+      // turns tell us which half to keep even when one reply spans many screens.
+      var low = 0.0;
+      var high = double.infinity;
       final fraction = count <= 1 ? 0.0 : offset / (count - 1);
-      final estimate = (maxExtent * fraction).clamp(0.0, maxExtent);
-      _scroll.jumpTo(estimate);
-      final settled = Completer<void>();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!settled.isCompleted) settled.complete();
-      });
-      await settled.future;
-      if (!mounted || !_scroll.hasClients) return;
-      final ctx = _turnKeys[turnNumber]?.currentContext;
-      if (ctx != null && ctx.mounted) {
-        await _ensureTurnAtTop(ctx, duration: Duration.zero);
+      const maxJumps = 20;
+      for (var attempt = 0; attempt <= maxJumps; attempt++) {
+        final target = _turnKeys[turnNumber]?.currentContext;
+        if (target != null && target.mounted) {
+          await Scrollable.ensureVisible(
+            target,
+            duration: reduced ? Duration.zero : FlintMotion.fast,
+            curve: FlintMotion.easeOut,
+          );
+          if (!active()) return;
+          // Correct the final alignment after lazy layout revises the extent.
+          await WidgetsBinding.instance.endOfFrame;
+          if (!active()) return;
+          if (target.mounted) {
+            await Scrollable.ensureVisible(target);
+            return;
+          }
+        }
+        if (attempt == maxJumps ||
+            widget.session.indexOfTurn(turnNumber) == null) {
+          break;
+        }
+        final pos = _scroll.position;
+        if (attempt > 0) {
+          final pastTarget = _turnKeys.entries.any(
+            (entry) =>
+                entry.key > turnNumber && entry.value.currentContext != null,
+          );
+          if (pastTarget) {
+            high = pos.pixels;
+          } else {
+            low = pos.pixels;
+          }
+        }
+        final upper = math.min(high, pos.maxScrollExtent);
+        final next = attempt == 0 ? upper * fraction : (low + upper) / 2;
+        if (attempt > 0 && (next - pos.pixels).abs() < 0.5) break;
+        _scroll.jumpTo(next);
+        await WidgetsBinding.instance.endOfFrame;
+        if (!active()) return;
       }
+      if (!mounted) return;
+      final palette = FlintPalette.of(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          elevation: 0,
+          backgroundColor: palette.fg,
+          content: Text(
+            '未能定位到第 $turnNumber 轮，请重试',
+            style: TextStyle(color: palette.bg),
+          ),
+        ),
+      );
     } finally {
-      _returning = false;
-      if (mounted) _onScroll();
+      if (mounted && id == _navigationId) {
+        _returning = false;
+        _onScroll();
+      }
     }
-  }
-
-  Future<void> _ensureTurnAtTop(
-    BuildContext turnContext, {
-    required Duration duration,
-  }) async {
-    await Scrollable.ensureVisible(
-      turnContext,
-      alignment: 0.0,
-      alignmentPolicy: ScrollPositionAlignmentPolicy.explicit,
-      duration: duration,
-      curve: FlintMotion.easeOut,
-    );
-    if (!mounted || !_scroll.hasClients || !turnContext.mounted) return;
-
-    final settled = Completer<void>();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!settled.isCompleted) settled.complete();
-    });
-    await settled.future;
-    if (!mounted || !_scroll.hasClients || !turnContext.mounted) return;
-    await Scrollable.ensureVisible(
-      turnContext,
-      alignment: 0.0,
-      alignmentPolicy: ScrollPositionAlignmentPolicy.explicit,
-      duration: Duration.zero,
-    );
   }
 
   void _onSession() {
@@ -291,7 +301,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
 
   Future<void> _returnToBottom() async {
     if (_returning || !_scroll.hasClients) return;
-    final session = widget.session;
+    final id = ++_navigationId;
     _follow = true;
     _jump.value = _JumpState.hidden;
     if (!MediaQuery.disableAnimationsOf(context)) {
@@ -302,7 +312,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
         duration: FlintMotion.normal,
         curve: FlintMotion.easeOut,
       );
-      if (!mounted || widget.session != session) return;
+      if (!mounted || id != _navigationId) return;
       _returning = false;
       // A pointer hold completes animateTo even before a drag is reported.
       if (!_scroll.hasClients) return;

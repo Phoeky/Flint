@@ -577,7 +577,12 @@ List<InlineSpan> _parseInline(
         final inner = text.substring(i + 2, end);
         final boldStyle = base.copyWith(fontWeight: FontWeight.w600);
         if (inner.contains('`')) {
-          spans.addAll(_parseInline(context, inner, boldStyle, p));
+          spans.add(
+            TextSpan(
+              style: boldStyle,
+              children: _parseInline(context, inner, boldStyle, p),
+            ),
+          );
         } else {
           spans.add(TextSpan(text: inner, style: boldStyle));
         }
