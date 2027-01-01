@@ -777,6 +777,7 @@ fn explicit_executor_keeps_workspace_tools_with_a_configured_planner() -> Test {
         assert_eq!(first["model"], "local");
         assert!(has_tool(&first, "create_file"));
         assert!(!has_tool(&first, "delegate_task"));
+        assert!(!has_tool(&first, "set_plan_outline"));
         let selected = respond(
             &listener,
             &calls(&[("create_file", json!({"path":"one.txt","text":"single"}))]),
@@ -916,6 +917,7 @@ fn explicit_planner_cannot_delegate_without_a_workspace_or_in_legacy_ask() -> Te
         let ask = respond(
             &listener,
             &calls(&[
+                ("set_plan_outline", two_steps()),
                 (
                     "delegate_task",
                     json!({"description":"edit","paths":["blocked.txt"]}),
@@ -925,6 +927,7 @@ fn explicit_planner_cannot_delegate_without_a_workspace_or_in_legacy_ask() -> Te
         );
         assert_eq!(ask["model"], "planner");
         assert!(has_tool(&ask, "read_file"));
+        assert!(!has_tool(&ask, "set_plan_outline"));
         assert!(!has_tool(&ask, "delegate_task") && !has_tool(&ask, "create_file"));
         assert_eq!(respond(&listener, &full_body())["model"], "planner");
     });
@@ -935,6 +938,7 @@ fn explicit_planner_cannot_delegate_without_a_workspace_or_in_legacy_ask() -> Te
             after: None,
         };
         workflow(&mut client, &mut cursor, |event| {
+            assert!(!matches!(event, Payload::PlanUpdated { .. }));
             if let Payload::ToolCompleted { success, .. } = &event {
                 assert!(!success);
             }
@@ -1004,6 +1008,7 @@ fn legacy_plan_limits_delegation_to_approved_paths_and_keeps_planner_read_only()
             )]);
             if scenario != "early" {
                 if scenario == "approved" {
+                    respond(&listener, &calls(&[("set_plan_outline", two_steps())]));
                     respond(&listener, &inspect);
                 }
                 let first = respond(
@@ -1248,6 +1253,310 @@ fn cancellation_closes_delegated_approval_and_preserves_file() -> Test {
     Ok(())
 }
 
+fn two_steps() -> Value {
+    json!({"steps":[{"id":"read","title":"检查输入"},{"id":"check","title":"验证结果"}]})
+}
+
+#[test]
+fn outline_links_titles_and_retries_without_disclosing_instructions_in_progress() -> Test {
+    use flint_protocol::StepState::{Completed, Pending, Running};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    client.command(&model("p", "planner", true))?;
+    client.command(&route(Some(reference("p", "planner"))))?;
+    let worker = thread::spawn(move || {
+        let initial = respond(&listener, &calls(&[("set_plan_outline", two_steps())]));
+        assert_eq!(initial["model"], "planner");
+        assert!(has_tool(&initial, "set_plan_outline"));
+        let delegate = |args| calls(&[("delegate_task", args)]);
+        let mut task = json!({
+            "description":"Inspect all source files and list missing inputs.", "paths":[],
+            "read_only":true, "title":"查".repeat(60), "outline_step_id":"read"
+        });
+        let planner = respond(&listener, &delegate(task.clone()));
+        assert!(planner["messages"].to_string().contains("Outline recorded"));
+        let child = respond(&listener, &full_body());
+        assert_eq!(child["model"], "local");
+        assert!(!has_tool(&child, "set_plan_outline"));
+        let instructions = child["messages"]
+            .as_array()
+            .expect("messages")
+            .last()
+            .expect("task")["content"]
+            .as_str()
+            .expect("assignment");
+        assert_eq!(
+            serde_json::from_str::<Value>(instructions).expect("assignment")["assignment"],
+            task["description"]
+        );
+        task["retry_of"] = json!("read");
+        task["outline_step_id"] = json!("check");
+        let review = respond(&listener, &delegate(task));
+        let report = review["messages"]
+            .as_array()
+            .expect("messages")
+            .last()
+            .expect("report")["content"]
+            .as_str()
+            .expect("report");
+        assert_eq!(
+            serde_json::from_str::<Value>(report).expect("report")["step_id"],
+            "read"
+        );
+        let retry = respond(
+            &listener,
+            &delegate(json!({
+                "description":"Check the generated inputs too.","paths":[],"read_only":true,"retry_of":"read"
+            })),
+        );
+        assert!(
+            retry["messages"]
+                .to_string()
+                .contains("original outline_step_id")
+        );
+        let child = respond(&listener, &full_body());
+        assert!(
+            child["messages"]
+                .to_string()
+                .contains("Check the generated inputs too.")
+        );
+        let mut next =
+            json!({"description":"Verify the input list.", "paths":[], "read_only":true});
+        let planner = respond(&listener, &delegate(next.clone()));
+        assert_eq!(planner["model"], "planner");
+        assert_eq!(respond(&listener, &full_body())["model"], "local");
+        next["outline_step_id"] = json!("read");
+        respond(&listener, &delegate(next));
+        let final_request = respond(&listener, &full_body());
+        assert!(
+            final_request["messages"]
+                .to_string()
+                .contains("pending outline_step_id")
+        );
+    });
+    client.command(&orchestrate(&session, "outline", "inspect and check"))?;
+    let mut cursor = SessionCursor {
+        session_id: session,
+        after: None,
+    };
+    let mut updates = Vec::new();
+    let mut details = Vec::new();
+    workflow(&mut client, &mut cursor, |event| {
+        match event {
+            Payload::PlanUpdated {
+                step_id,
+                description,
+                state,
+            } => updates.push((step_id, description, state)),
+            Payload::ToolStarted {
+                tool,
+                detail: Some(detail),
+                ..
+            } if tool == "delegate_task" => details.push(detail),
+            Payload::ApprovalRequested { .. } | Payload::CheckpointSaved { .. } => {
+                panic!("unexpected side effect")
+            }
+            other => return completed(other),
+        }
+        false
+    })?;
+    worker.join().expect("provider");
+    let title = "查".repeat(60);
+    assert_eq!(details, [title.as_str(), title.as_str(), "验证结果"]);
+    assert_eq!(
+        updates,
+        [
+            ("read".into(), "检查输入".into(), Pending),
+            ("check".into(), "验证结果".into(), Pending),
+            ("read".into(), title.clone(), Running),
+            ("read".into(), title.clone(), Running),
+            ("read".into(), title, Completed),
+            ("check".into(), "验证结果".into(), Running),
+            ("check".into(), "验证结果".into(), Completed),
+        ]
+    );
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn outline_rejects_invalid_steps_and_delegations_before_publishing_progress() -> Test {
+    use flint_protocol::StepState;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    worktree::fixture(&root)?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    client.command(&model("p", "planner", true))?;
+    client.command(&route(Some(reference("p", "planner"))))?;
+    let worker = thread::spawn(move || {
+        let outline = |args| calls(&[("set_plan_outline", args)]);
+        let delegate = |args| calls(&[("delegate_task", args)]);
+        let mut task = json!({"description":"inspect", "paths":[], "read_only":true, "outline_step_id":"read"});
+        let mut invalid = vec![
+            outline(json!({"steps":[{"id":"only","title":"only"}]})),
+            outline(
+                json!({"steps":(0..9).map(|i| json!({"id":i.to_string(),"title":"task"})).collect::<Vec<_>>()}),
+            ),
+            calls(&[
+                ("set_plan_outline", two_steps()),
+                ("set_plan_outline", two_steps()),
+            ]),
+        ];
+        for (field, value) in [
+            ("id", "read".into()),
+            ("id", " ".into()),
+            ("title", "".into()),
+            ("title", "两\n行".into()),
+            ("title", "字".repeat(81)),
+            ("unknown", "extra".into()),
+        ] {
+            let mut args = two_steps();
+            args["steps"][1][field] = Value::String(value);
+            invalid.push(outline(args));
+        }
+        let mut valid = two_steps();
+        valid["steps"][1]["title"] = json!("字".repeat(80));
+        let mut cases = invalid
+            .into_iter()
+            .map(|body| (body, false))
+            .collect::<Vec<_>>();
+        cases.push((outline(valid), true));
+        cases.push((outline(two_steps()), false));
+        for title in [" ".into(), "bad\tlabel".into(), "字".repeat(61)] {
+            task["title"] = json!(title);
+            cases.push((delegate(task.clone()), false));
+        }
+        task["title"] = json!("检查");
+        task["outline_step_id"] = json!("missing");
+        cases.push((delegate(task), false));
+        let mut expected_success = None;
+        for (body, success) in cases.into_iter().chain([(full_body(), true)]) {
+            let request = respond(&listener, &body);
+            assert_eq!(request["model"], "planner");
+            if let Some(previous) = expected_success {
+                let last = request["messages"]
+                    .as_array()
+                    .expect("messages")
+                    .last()
+                    .expect("result");
+                assert_eq!(
+                    !last["content"]
+                        .as_str()
+                        .expect("result")
+                        .starts_with("Error:"),
+                    previous
+                );
+            }
+            expected_success = Some(success);
+        }
+    });
+    client.command(&orchestrate(&session, "invalid", "inspect"))?;
+    let mut cursor = SessionCursor {
+        session_id: session,
+        after: None,
+    };
+    let mut pending = Vec::new();
+    workflow(&mut client, &mut cursor, |event| {
+        if matches!(event, Payload::WorktreeUpdated { .. }) {
+            assert_eq!(pending.len(), 2, "outline metadata triggered a checkout");
+        }
+        if let Payload::PlanUpdated {
+            step_id,
+            description,
+            state,
+        } = event
+        {
+            assert_eq!(state, StepState::Pending);
+            pending.push((step_id, description));
+            return false;
+        }
+        completed(event)
+    })?;
+    worker.join().expect("provider");
+    assert_eq!(
+        pending,
+        [
+            ("read".into(), "检查输入".into()),
+            ("check".into(), "字".repeat(80))
+        ]
+    );
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn outline_marks_an_interrupted_executor_failed_and_keeps_pending_steps() -> Test {
+    use flint_protocol::StepState::{Failed, Pending, Running};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    client.command(&model("p", "planner", true))?;
+    client.command(&route(Some(reference("p", "planner"))))?;
+    let worker = thread::spawn(move || {
+        let task = calls(&[(
+            "delegate_task",
+            json!({"description":"inspect", "paths":[], "read_only":true, "outline_step_id":"check"}),
+        )]);
+        respond(&listener, &task);
+        let rejected = respond(&listener, &calls(&[("set_plan_outline", two_steps())]));
+        assert!(
+            rejected["messages"]
+                .to_string()
+                .contains("Call set_plan_outline before")
+        );
+        respond(&listener, &task);
+        let (mut socket, _) = listener.accept().expect("executor");
+        let request: Value = serde_json::from_slice(&read_request(&mut socket)).expect("request");
+        assert_eq!(request["model"], "local");
+        write!(socket, "HTTP/1.1 400 failed\r\nConnection: close\r\n\r\n").expect("HTTP response");
+    });
+    client.command(&orchestrate(&session, "interrupted", "inspect"))?;
+    let mut cursor = SessionCursor {
+        session_id: session,
+        after: None,
+    };
+    let mut updates = Vec::new();
+    workflow(&mut client, &mut cursor, |event| {
+        if let Payload::PlanUpdated { step_id, state, .. } = event {
+            updates.push((step_id, state));
+            return false;
+        }
+        matches!(
+            event,
+            Payload::TaskStateChanged {
+                state: TaskState::Failed
+            }
+        )
+    })?;
+    worker.join().expect("provider");
+    assert_eq!(
+        updates,
+        [
+            ("read".into(), Pending),
+            ("check".into(), Pending),
+            ("check".into(), Running),
+            ("check".into(), Failed)
+        ]
+    );
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
 #[test]
 fn read_only_delegation_checks_the_workspace_without_claiming_write_paths() -> Test {
     let temp = tempfile::tempdir()?;
@@ -1355,6 +1664,7 @@ fn read_only_delegation_checks_the_workspace_without_claiming_write_paths() -> T
 
 #[test]
 fn read_only_delegation_denies_edits_even_in_full_auto() -> Test {
+    use flint_protocol::StepState;
     for mode in [AgentMode::SandboxAuto, AgentMode::FullAuto] {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("project");
@@ -1371,10 +1681,12 @@ fn read_only_delegation_denies_edits_even_in_full_auto() -> Test {
                 calls(&[(
                     "delegate_task",
                     json!({
-                        "description":"inspect","read_only":true,"paths":paths
+                        "description":"inspect","read_only":true,"paths":paths,
+                        "title":"检查文本", "outline_step_id":"read"
                     }),
                 )])
             };
+            respond(&listener, &calls(&[("set_plan_outline", two_steps())]));
             respond(&listener, &delegate(json!(["note.txt"])));
             let rejected = respond(&listener, &delegate(json!([])));
             assert_eq!(rejected["model"], "planner");
@@ -1418,7 +1730,22 @@ fn read_only_delegation_denies_edits_even_in_full_auto() -> Test {
             session_id: session,
             after: None,
         };
+        let mut states = Vec::new();
         workflow(&mut client, &mut cursor, |event| {
+            if let Payload::PlanUpdated {
+                step_id,
+                description,
+                state,
+            } = event
+            {
+                if step_id == "read" {
+                    if state != StepState::Pending {
+                        assert_eq!(description, "检查文本");
+                    }
+                    states.push(state);
+                }
+                return false;
+            }
             assert!(!matches!(
                 event,
                 Payload::CheckpointSaved { .. } | Payload::ApprovalRequested { .. }
@@ -1431,6 +1758,10 @@ fn read_only_delegation_denies_edits_even_in_full_auto() -> Test {
             )
         })?;
         worker.join().expect("provider");
+        assert_eq!(
+            states,
+            [StepState::Pending, StepState::Running, StepState::Failed]
+        );
         assert!(!root.join("new.txt").exists());
         assert_eq!(fs::read(root.join("note.txt"))?, b"original\n");
         drop(client);

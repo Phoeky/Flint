@@ -512,6 +512,28 @@ impl Turn<'_> {
     }
 
     fn drive(&mut self, native: &mut NativeTools, peers: &mut mcp::Catalog) -> Result<String> {
+        let mut work = None;
+        let mut review = None;
+        let result = self.drive_loop(native, peers, &mut work, &mut review);
+        // A cancelled stream or failed provider request can end the turn
+        // before either the executor or the coordinator returns a report.
+        if result.is_err() {
+            if let Some(child) = work {
+                child.fail(self, "Delegation interrupted.")?;
+            } else if let Some(previous) = review {
+                previous.interrupt(self)?;
+            }
+        }
+        result
+    }
+
+    fn drive_loop(
+        &mut self,
+        native: &mut NativeTools,
+        peers: &mut mcp::Catalog,
+        work: &mut Option<orchestration::Work>,
+        review: &mut Option<orchestration::Review>,
+    ) -> Result<String> {
         let mut audit = History::open(self.store)?;
         let deadline = self.allowance.deadline;
         let mut verification = verification::Verification::freeze(self, native, &audit, deadline)?;
@@ -520,9 +542,7 @@ impl Turn<'_> {
             .max_blocking_threads(1)
             .build()?;
         let executor = self.executor.take();
-        let mut work: Option<orchestration::Work> = None;
-        let mut review: Option<orchestration::Review> = None;
-        let mut assignments = 0;
+        let mut delegations = orchestration::Delegations::default();
         let mut conversation = definitions(self.config, self.task.mode, false);
         peers.discover(self, deadline)?;
         if self.config.role == ModelRole::Executor {
@@ -569,18 +589,18 @@ impl Turn<'_> {
             };
             let delegated = work.is_some();
             if step != 0 {
-                if let Some(child) = &mut work {
+                if let Some(child) = work {
                     child.step.chat.request_id = format!("{base_id}:{step}");
                 } else {
                     self.chat.request_id = format!("{base_id}:{step}");
                 }
             }
-            if let Some(child) = &mut work {
+            if let Some(child) = work {
                 child.step.transcript.compact_requested()?;
             } else {
                 conversation.compact_requested()?;
             }
-            let (chat, meter, transcript, writes) = match (&work, &executor) {
+            let (chat, meter, transcript, writes) = match (work.as_ref(), &executor) {
                 (Some(child), Some((_, meter))) => (
                     &child.step.chat,
                     meter,
@@ -746,7 +766,7 @@ impl Turn<'_> {
                 }
             };
             drop(prepared);
-            let transcript = match &mut work {
+            let transcript = match work {
                 Some(child) => &mut child.step.transcript,
                 None => &mut conversation,
             };
@@ -795,11 +815,17 @@ impl Turn<'_> {
                 usage.and_then(|u| u.input_tokens),
             )?;
             let mut expansion_left = transcript.expansion_limit();
-            if round.is_some() {
+            // Registering display metadata alone needs no checkout.
+            if round.as_ref().is_some_and(|round| {
+                round
+                    .calls
+                    .iter()
+                    .any(|call| call.name != "set_plan_outline")
+            }) {
                 self.bind_workspace(&audit, native)?;
             }
             let Some(round) = round else {
-                if let Some(child) = &mut work {
+                if let Some(child) = work {
                     if step_text.trim().is_empty() {
                         if empty_nudges < 1 && ordinal > 0 {
                             empty_nudges += 1;
@@ -865,7 +891,7 @@ impl Turn<'_> {
                         self.writer.number(),
                     )?;
                     let child = work.take().ok_or(ExecutionError::State)?;
-                    review = Some(child.report(
+                    *review = Some(child.report(
                         self,
                         &mut conversation,
                         outcome,
@@ -954,17 +980,19 @@ impl Turn<'_> {
                 }
                 ordinal += 1;
                 let id = format!("tool-{ordinal}");
-                self.publish(Payload::ToolStarted {
-                    call_id: id.clone(),
-                    tool: call.name.clone(),
-                    detail: tool_detail(&call.name, &call.arguments),
-                })?;
-                let assignment = match orchestration::Assignment::validate(
+                let assignment = orchestration::Assignment::validate(
                     native,
                     &call.arguments,
                     review.as_ref(),
                     (self.task.mode == AgentMode::Plan).then_some(scope.as_slice()),
-                ) {
+                    &delegations,
+                );
+                self.publish(Payload::ToolStarted {
+                    call_id: id.clone(),
+                    tool: call.name.clone(),
+                    detail: assignment.as_ref().ok().and_then(|task| task.detail()),
+                })?;
+                let assignment = match assignment {
                     Ok(assignment) => assignment,
                     Err(reason) => {
                         self.writer.record_tool_result(&id, false, reason)?;
@@ -973,16 +1001,16 @@ impl Turn<'_> {
                         continue;
                     }
                 };
-                work = Some(orchestration::Work::start(
+                *work = Some(orchestration::Work::start(
                     self,
                     route,
                     round,
                     id,
                     review.take(),
-                    &mut assignments,
+                    &mut delegations,
                     assignment,
                 )?);
-                if let Some(child) = &mut work
+                if let Some(child) = work
                     && !child.step.read_only()
                 {
                     peers.define(&mut child.step.transcript);
@@ -994,7 +1022,7 @@ impl Turn<'_> {
             for call in &round.calls {
                 ordinal += 1;
                 let id = format!("tool-{ordinal}");
-                let peer = peers.find(&call.name).filter(|_| match &work {
+                let peer = peers.find(&call.name).filter(|_| match work.as_ref() {
                     Some(child) => !child.step.read_only(),
                     None => self.config.role == ModelRole::Executor,
                 });
@@ -1008,7 +1036,16 @@ impl Turn<'_> {
                     tool: tool_name,
                     detail: tool_detail(&call.name, &call.arguments),
                 })?;
-                let (success, output) = if call.name == "delegate_task" {
+                let (success, output) = if call.name == "set_plan_outline" {
+                    if executor.is_some() && !delegated && round.calls.len() == 1 {
+                        delegations.set_outline(self, &call.arguments)?
+                    } else {
+                        (
+                            false,
+                            "Only the coordinator may send set_plan_outline, alone.".into(),
+                        )
+                    }
+                } else if call.name == "delegate_task" {
                     (
                         false,
                         "Only the coordinator may send delegate_task, one call at a time, alone."
@@ -1054,7 +1091,7 @@ impl Turn<'_> {
                 } else {
                     // Approval constrains delegation. It never gives the
                     // coordinator the child's write authority.
-                    let edit_scope: &[PathBuf] = match &work {
+                    let edit_scope: &[PathBuf] = match work.as_ref() {
                         Some(child) => &child.step.scope,
                         None if self.config.role == ModelRole::Planner => &[],
                         None => &scope,
@@ -1098,7 +1135,7 @@ impl Turn<'_> {
                     if success {
                         failed_operations.remove(&operation);
                         edited |= edit;
-                        if edit && let Some(child) = &mut work {
+                        if edit && let Some(child) = work {
                             child.step.changed.insert(operation.1);
                         }
                     } else {
@@ -1139,7 +1176,7 @@ impl Turn<'_> {
                 transcript.remember_summary(index, summary, requested)?;
             }
         }
-        if let Some(child) = work {
+        if let Some(child) = work.take() {
             child.abort(self)?;
         }
         Err(ByokError::BudgetExceeded.into())
@@ -1326,12 +1363,16 @@ impl Turn<'_> {
         plan: &ProposedPlan,
         deadline: Instant,
     ) -> Result<bool> {
-        for (index, step) in plan.steps.iter().enumerate() {
-            self.publish(Payload::PlanUpdated {
-                step_id: format!("{call}-{index}"),
-                description: step.description.clone(),
-                state: StepState::Pending,
-            })?;
+        // In orchestration the approval discloses paths, while delegation
+        // owns the progress rows. Do not count the approval as extra work.
+        if self.config.role != ModelRole::Planner {
+            for (index, step) in plan.steps.iter().enumerate() {
+                self.publish(Payload::PlanUpdated {
+                    step_id: format!("{call}-{index}"),
+                    description: step.description.clone(),
+                    state: StepState::Pending,
+                })?;
+            }
         }
         let id = format!("plan-{}-{}-{call}", self.task.session_id, self.task.task_id);
         let arguments = plan
@@ -1593,10 +1634,7 @@ fn tool_detail(name: &str, args: &Value) -> Option<String> {
             .get("operation")
             .and_then(Value::as_str)
             .and_then(compact_detail),
-        "delegate_task" => args
-            .get("description")
-            .and_then(Value::as_str)
-            .and_then(compact_detail),
+        "delegate_task" | "set_plan_outline" => None,
         _ => path.and_then(compact_detail),
     }
 }
@@ -1620,6 +1658,7 @@ fn display_name(name: &str) -> &str {
         | "web_fetch"
         | "browser_inspect"
         | "propose_plan"
+        | "set_plan_outline"
         | "windows_shell"
         | "delegate_task" => name,
         _ => "unknown_tool",
