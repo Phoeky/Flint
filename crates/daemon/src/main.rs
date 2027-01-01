@@ -40,6 +40,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         #[cfg(windows)]
+        [action, pid] if action == "recover-update" => {
+            if flint_daemon::recover_update(pid.to_str().ok_or("invalid pid")?.parse()?)? {
+                std::process::exit(10);
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        [action] if action == "uninstall-updates" => {
+            flint_daemon::uninstall_updates()?;
+            Ok(())
+        }
+        #[cfg(windows)]
+        [action] if action == "release-version" => {
+            println!("{}", flint_daemon::RELEASE_VERSION);
+            Ok(())
+        }
+        #[cfg(windows)]
         [action, store, project] if action == "cli-status" => {
             let status = flint_daemon::ExecutionWorker::cli_status(Path::new(store), Path::new(project))?;
             println!("{status}");

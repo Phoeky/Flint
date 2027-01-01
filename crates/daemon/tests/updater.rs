@@ -59,6 +59,13 @@ fn child(role: &str) -> Test {
             fs::write("complete", b"ok")?;
         }
         "cleanup" => flint_daemon::cleanup_updater(),
+        "recovered" => {
+            assert_eq!(fs::read("data/app.so")?, b"old");
+            assert_eq!(fs::read("personal.txt")?, b"preserved");
+            fs::write("restored", b"ok")?;
+            thread::sleep(Duration::from_millis(1300));
+            fs::write("done", b"ok")?;
+        }
         _ => panic!("invalid test role"),
     }
     Ok(())
@@ -73,6 +80,8 @@ fn waits_for_both_processes_then_restarts_and_cleans_the_portable_copy() -> Test
     let root = tmp.path();
     let stage = root.join(".flint-update-0123456789abcdef0123456789abcdef");
     let dir = PrivateDir::ensure(&stage)?;
+    dir.create("owner.lock")?
+        .write_all(b".flint-update-0123456789abcdef0123456789abcdef")?;
     let payload = dir.create_dir("payload")?;
     let mut files = BTreeMap::new();
     for name in [
@@ -140,5 +149,44 @@ fn waits_for_both_processes_then_restarts_and_cleans_the_portable_copy() -> Test
     wait_for(|| root.join("complete").exists())?;
     assert_eq!(fs::read(root.join("restarted"))?, b"ok");
     assert!(!stage.exists());
+    // Simulate an abrupt stop between renames, then use the native runner's
+    // recovery entry point. The previous updater process no longer exists.
+    wait_for(|| {
+        fs::copy(
+            env!("CARGO_BIN_EXE_flint-daemon"),
+            root.join("flint-daemon.exe"),
+        )
+        .is_ok()
+    })?;
+    let dir = PrivateDir::ensure(&stage)?;
+    dir.create("owner.lock")?
+        .write_all(b".flint-update-0123456789abcdef0123456789abcdef")?;
+    dir.create_dir("backup")?.create("0")?.write_all(b"old")?;
+    dir.create_dir("payload")?;
+    dir.create("waiting")?;
+    dir.write_atomic(
+        "rollback.json",
+        br#"{"previous":null,"managed":null,"dirs":[],"files":["data/app.so"],"created":{}}"#,
+    )?;
+    drop(dir);
+    let mut desktop = fixture(&root.join("flint.exe"))?;
+    let status = Command::new(root.join("flint-daemon.exe"))
+        .arg("recover-update")
+        .arg(desktop.id().to_string())
+        .env(ROLE, "recovered")
+        .current_dir(root)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()?;
+    assert_eq!(status.code(), Some(10));
+    assert_eq!(fs::read(root.join("data/app.so"))?, b"new");
+    desktop
+        .stdin
+        .take()
+        .ok_or("desktop input")?
+        .write_all(b"x")?;
+    assert!(desktop.wait()?.success());
+    wait_for(|| root.join("done").exists())?;
+    assert!(root.join("restored").exists());
+    assert!(!stage.join("rollback.json").exists());
     Ok(())
 }

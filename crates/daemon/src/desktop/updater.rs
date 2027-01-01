@@ -19,9 +19,9 @@ mod releases;
 mod replace;
 use package::Stage;
 use releases::Release;
-pub use replace::{cleanup_updater, run_updater};
+pub use replace::{cleanup_updater, recover_update, run_updater, uninstall_updates};
 
-const CURRENT: &str = match option_env!("FLINT_RELEASE_VERSION") {
+pub const CURRENT: &str = match option_env!("FLINT_RELEASE_VERSION") {
     Some(version) => version,
     None => "0.1.1-alpha",
 };

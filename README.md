@@ -126,6 +126,7 @@ flint status
 
 ```powershell
 # 1. Build and test Rust workspace (daemon + CLI)
+$env:FLINT_RELEASE_VERSION = '0.1.1-alpha'
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -141,7 +142,7 @@ flutter build windows --release
 
 # 3. Package Windows portable zip (optional)
 cd ..\..
-pwsh -NoProfile -File scripts/package-release.ps1 -Version 0.1.0-alpha -SkipBuild
+pwsh -NoProfile -File scripts/package-release.ps1 -Version $env:FLINT_RELEASE_VERSION -SkipBuild
 ```
 
 On Linux or macOS, package the headless runtime with:

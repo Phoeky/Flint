@@ -126,6 +126,7 @@ flint status
 
 ```powershell
 # 1. 构建并测试 Rust 工作区（Daemon + CLI）
+$env:FLINT_RELEASE_VERSION = '0.1.1-alpha'
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -141,7 +142,7 @@ flutter build windows --release
 
 # 3. 打包 Windows 便携包（可选）
 cd ..\..
-pwsh -NoProfile -File scripts/package-release.ps1 -Version 0.1.0-alpha -SkipBuild
+pwsh -NoProfile -File scripts/package-release.ps1 -Version $env:FLINT_RELEASE_VERSION -SkipBuild
 ```
 
 在 Linux 或 macOS 上打包无头运行时：

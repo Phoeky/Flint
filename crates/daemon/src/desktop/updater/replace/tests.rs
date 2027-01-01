@@ -130,6 +130,47 @@ impl Drop for TestKey {
 }
 
 #[test]
+fn only_abandoned_stages_are_reaped_and_interrupted_swaps_recover() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut abandoned = ready(root)?;
+    let abandoned_path = abandoned.path.clone();
+    assert!(pending(root)?.is_none());
+    assert!(abandoned_path.exists());
+    abandoned.handed_off = true;
+    drop(abandoned);
+    assert!(pending(root)?.is_none());
+    assert!(!abandoned_path.exists());
+
+    fs::write(root.join("bin-user.txt"), "user")?;
+    fs::create_dir(root.join("data"))?;
+    fs::write(root.join("data/app.so"), "old")?;
+    let mut stage = ready(root)?;
+    let dir = PrivateDir::open(&stage.path)?;
+    let files = package::verified_inventory(&dir, stage.inventory)?;
+    let journal = Journal::prepare(root, &stage.path, &files, None, None)?;
+    for (index, name) in journal.files.iter().enumerate() {
+        journal.install(root, &stage.path, index)?;
+        if name == "data/app.so" {
+            break;
+        }
+    }
+    assert_eq!(fs::read(root.join("data/app.so"))?, b"new");
+    assert!(pending(root).is_err());
+    stage.handed_off = true;
+    drop(stage);
+    drop(journal);
+    drop(dir);
+    let (path, hash, _lock) = pending(root)?.ok_or("lost journal")?;
+    restore(root, &path, hash, ARP)?;
+    assert_eq!(fs::read(root.join("data/app.so"))?, b"old");
+    assert_eq!(fs::read(root.join("bin-user.txt"))?, b"user");
+    assert!(!root.join("bin").exists());
+    assert!(!path.join(JOURNAL).exists());
+    Ok(())
+}
+
+#[test]
 fn installer_registration_tracks_only_its_own_root_and_rolls_back_on_launch_failure() -> Test {
     let tmp = tempfile::tempdir()?;
     let root = dunce::canonicalize(tmp.path())?;
@@ -174,6 +215,17 @@ fn installer_registration_tracks_only_its_own_root_and_rolls_back_on_launch_fail
         );
         assert_eq!(fs::read_to_string(root.join("Uninstall.exe"))?, "keep");
         assert!(!stage.path.join("backup").exists());
+        if fail {
+            assert!(managed_value(&key)?.is_none());
+        }
     }
+    fs::write(root.join("data/keep.txt"), b"user")?;
+    fs::write(root.join("data/icudtl.dat"), b"edited")?;
+    remove_managed(&root, &key)?;
+    assert!(!root.join("flint_pipe.dll").exists());
+    assert!(!root.join("data/app.so").exists());
+    assert_eq!(fs::read(root.join("data/keep.txt"))?, b"user");
+    assert_eq!(fs::read(root.join("data/icudtl.dat"))?, b"edited");
+    assert!(root.join("flint.exe").is_file());
     Ok(())
 }

@@ -4,7 +4,9 @@ pub mod byok;
 mod code;
 mod desktop;
 #[cfg(windows)]
-pub use desktop::updater::{cleanup_updater, run_updater};
+pub use desktop::updater::{
+    CURRENT as RELEASE_VERSION, cleanup_updater, recover_update, run_updater, uninstall_updates,
+};
 mod history;
 mod ipc;
 pub use history::SessionHistory;

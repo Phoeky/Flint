@@ -192,6 +192,27 @@ jobs:
           Start-Process -FilePath (Join-Path $customDir 'Uninstall.exe') -ArgumentList '/S' -Wait
           Wait-UninstallClean $customDir
 
+          # Simulate a DLL added by a later portable update and an unrelated user file.
+          $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$customDir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Update fixture install failed with exit code $($p.ExitCode)" }
+          Assert-Installed $customDir
+          $added = Join-Path $customDir 'updated-plugin.dll'
+          $personal = Join-Path $customDir 'personal.txt'
+          [IO.File]::WriteAllText($added, 'new plugin')
+          [IO.File]::WriteAllText($personal, 'preserve')
+          $digest = [Convert]::FromHexString((Get-FileHash -LiteralPath $added -Algorithm SHA256).Hash)
+          $managed = @{ 'updated-plugin.dll' = [int[]]$digest } | ConvertTo-Json -Compress
+          Set-ItemProperty -LiteralPath $arp -Name UpdatedFiles -Value $managed
+          Start-Process -FilePath (Join-Path $customDir 'Uninstall.exe') -ArgumentList '/S' -Wait
+          $deadline = [DateTime]::UtcNow.AddSeconds(30)
+          while ((Test-Path $arp) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 300 }
+          if ((Test-Path -LiteralPath $added) -or [IO.File]::ReadAllText($personal) -ne 'preserve') {
+            throw 'Updated payload cleanup failed or affected unrelated files'
+          }
+          Remove-Item -LiteralPath $personal
+          [IO.Directory]::Delete($customDir, $false)
+          Wait-UninstallClean $customDir
+
           # 3. Non-empty directory must be rejected without touching existing files
           $dirtyDir = Join-Path $env:LOCALAPPDATA 'Temp\FlintDirtySmoke'
           New-Item -ItemType Directory -Path $dirtyDir -Force | Out-Null

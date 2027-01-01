@@ -16,6 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 pub(super) const PREFIX: &str = ".flint-update-";
 pub(super) const HELPER: &str = "flint-updater.exe";
 pub(super) const PAYLOAD: &str = "payload";
+pub(super) const OWNER: &str = "owner.lock";
 pub(super) const REQUIRED: &[&str] = &[
     "flint.exe",
     "flint-daemon.exe",
@@ -35,6 +36,7 @@ pub(super) struct Stage {
     pub inventory: [u8; 32],
     pub handed_off: bool,
     expected: Option<[u8; 32]>,
+    _lease: File,
 }
 
 impl Drop for Stage {
@@ -74,8 +76,16 @@ impl Stage {
         if path.try_exists()? {
             return Err(io::Error::other(INVALID));
         }
-        PrivateDir::ensure(&path).map_err(io::Error::other)?;
+        let dir = PrivateDir::ensure(&path).map_err(io::Error::other)?;
+        let mut owner = dir.create(OWNER).map_err(io::Error::other)?;
+        owner.write_all(
+            path.file_name()
+                .ok_or_else(|| io::Error::other(INVALID))?
+                .as_encoded_bytes(),
+        )?;
+        let lease = lease(&path)?;
         Ok(Self {
+            _lease: lease,
             path,
             version: String::new(),
             inventory: [0; 32],
@@ -132,6 +142,16 @@ impl Stage {
     }
 }
 
+pub(super) fn lease(stage: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(stage.join(OWNER))?;
+    private_fs::verify(&file).map_err(io::Error::other)?;
+    file.try_lock_shared()?;
+    Ok(file)
+}
+
 pub(super) fn digest(bytes: &[u8]) -> [u8; 32] {
     let mut result = [0; 32];
     result.copy_from_slice(aws_lc_rs::digest::digest(&SHA256, bytes).as_ref());
@@ -154,7 +174,7 @@ pub(super) fn checksum(bytes: &[u8], name: &str) -> Outcome<[u8; 32]> {
     found.ok_or(INVALID)
 }
 
-fn stream(
+pub(super) fn stream(
     mut input: impl Read,
     mut output: impl Write,
     mut remaining: u64,

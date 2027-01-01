@@ -46,7 +46,18 @@ pub(super) fn bundle(version: &str) -> String {
 }
 
 fn address(version: &str, name: &str) -> String {
-    format!("{DOWNLOAD}/v{version}/{name}")
+    format!("{DOWNLOAD}/v{version}/{name}").replace('+', "%2B")
+}
+
+// '+' is the only character in a SemVer tag or bundle name that needs
+// escaping. Keep all other path bytes exact, including the '/' boundaries.
+fn normalize_plus(value: &str) -> String {
+    value.replace("%2B", "+").replace("%2b", "+")
+}
+
+fn matches_asset(url: &str, version: &str, name: &str) -> bool {
+    url.strip_prefix(DOWNLOAD)
+        .is_some_and(|suffix| normalize_plus(suffix) == format!("/v{version}/{name}"))
 }
 
 fn select(entries: Vec<Entry>, current: &Version) -> Outcome<Option<Release>> {
@@ -74,7 +85,7 @@ fn select(entries: Vec<Entry>, current: &Version) -> Outcome<Option<Release>> {
         let mut candidates = entry.assets.iter().filter(|asset| asset.name == name);
         let asset = candidates.next().ok_or(SOURCE)?;
         if candidates.next().is_some()
-            || asset.browser_download_url != address(&version, name)
+            || !matches_asset(&asset.browser_download_url, &version, name)
             || !(1..=limit).contains(&asset.size)
         {
             return Err(SOURCE);
@@ -175,11 +186,11 @@ fn retry_at(headers: &header::HeaderMap, now: u64) -> u64 {
 }
 
 fn tag_version(link: &str) -> Outcome<Version> {
-    let tag = link
-        .strip_prefix(TAG)
-        .filter(|s| s.len() <= 64)
-        .ok_or(SOURCE)?;
-    Version::parse(tag).map_err(|_| SOURCE)
+    let tag = normalize_plus(link.strip_prefix(TAG).ok_or(SOURCE)?);
+    if tag.len() > 64 {
+        return Err(SOURCE);
+    }
+    Version::parse(&tag).map_err(|_| SOURCE)
 }
 
 fn feed_version(bytes: &[u8]) -> Outcome<Version> {
@@ -292,11 +303,24 @@ pub(super) async fn check() -> Outcome<Option<Release>> {
     if response.status() != 200 {
         return Err(NETWORK);
     }
+    let more = response
+        .headers()
+        .get_all(header::LINK)
+        .iter()
+        .any(|value| {
+            value
+                .to_str()
+                .is_ok_and(|links| links.contains("rel=\"next\""))
+        });
     let bytes = small(response, 4 * 1024 * 1024).await?;
-    select(
+    let found = select(
         serde_json::from_slice(&bytes).map_err(|_| SOURCE)?,
         &current,
-    )
+    )?;
+    if current.pre.is_empty() && more && found.is_none() {
+        return fallback(&client, &current).await;
+    }
+    Ok(found)
 }
 
 pub(super) async fn download(
@@ -388,7 +412,7 @@ mod tests {
         let feed =
             |items: &str| format!(r#"<feed xmlns="http://www.w3.org/2005/Atom">{items}</feed>"#);
         let entry = |url: &str| format!(r#"<entry><link rel="alternate" href="{url}"/></entry>"#);
-        let items = ["0.2.0-alpha.2", "0.2.0-alpha.10", "0.1.0"]
+        let items = ["0.2.0-alpha.2", "0.2.0-alpha.10%2Bbuild.1", "0.1.0"]
             .map(|v| entry(&format!("{TAG}{v}")))
             .join("");
         let nested = format!("<content>{}</content>", entry(&format!("{TAG}9.0.0")));
@@ -401,8 +425,25 @@ mod tests {
             feed_version(feed(&(items + &invalid)).as_bytes())
                 .expect("release")
                 .to_string(),
-            "0.2.0-alpha.10"
+            "0.2.0-alpha.10+build.1"
         );
+    }
+
+    #[test]
+    fn build_metadata_is_decoded_only_in_expected_asset_paths() {
+        let version = "1.0.0+win.1";
+        let name = "Flint-v1.0.0+win.1-windows-x64.zip";
+        let url = format!("{DOWNLOAD}/v1.0.0%2Bwin.1/Flint-v1.0.0%2Bwin.1-windows-x64.zip");
+        assert!(matches_asset(&url, version, name));
+        assert!(matches_asset(&url.replace("%2B", "+"), version, name));
+        for bad in [
+            url.replace("%2B", "%2F"),
+            url.replace("/v1", "/other/v1"),
+            url.replace("github.com", "example.invalid"),
+            url.replace(".zip", ".exe"),
+        ] {
+            assert!(!matches_asset(&bad, version, name));
+        }
     }
 
     #[test]

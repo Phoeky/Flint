@@ -348,6 +348,13 @@ FunctionEnd
 Section "Uninstall"
   DetailPrint "保留所有用户数据、对话历史和项目文件。"
   Call un.StopFlint
+  ${If} ${FileExists} "$INSTDIR\flint-daemon.exe"
+    nsExec::Exec /TIMEOUT=60000 '"$INSTDIR\flint-daemon.exe" uninstall-updates'
+    Pop $0
+    ${If} $0 != "0"
+      Abort "无法移除升级文件，请关闭 Flint 后重试。"
+    ${EndIf}
+  ${EndIf}
   StrCpy $0 0
   ClearErrors
   ReadRegDWORD $0 HKCU "${ARP}" "PathAdded"

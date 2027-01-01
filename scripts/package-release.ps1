@@ -5,7 +5,7 @@
 .EXAMPLE
     pwsh -NoProfile -File scripts/package-release.ps1 -Version 0.1.0-alpha
 .EXAMPLE
-    pwsh -NoProfile -File scripts/package-release.ps1 -SkipBuild -DryRun
+    pwsh -NoProfile -File scripts/package-release.ps1 -Version 0.1.1-alpha -SkipBuild -DryRun
 .EXAMPLE
     pwsh -NoProfile -File scripts/package-release.ps1 -ValidateOnly
 #>
@@ -184,6 +184,10 @@ if (!$SkipBuild) { Invoke-ReleaseBuild }
 Assert-ReleaseFiles $DesktopRelease $Runtime
 Assert-ReleaseFiles $RustRelease @('flint-daemon.exe', 'flint.exe')
 Assert-ReleaseFiles $RepoRoot $Documents
+$embedded = & (Join-Path $RustRelease 'flint-daemon.exe') release-version
+if ($embedded -cne $Version) {
+    throw "Daemon release version '$embedded' differs from '$Version'. Rebuild with FLINT_RELEASE_VERSION set to the requested version."
+}
 
 # Ship runtime files only. Ignore import libraries, debug symbols and a stale daemon in the runner.
 $inputs = [ordered]@{
