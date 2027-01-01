@@ -278,6 +278,23 @@ void main() {
         await advance();
         expect(position.pixels, 200);
         expect(find.bySemanticsLabel('有新消息'), findsOneWidget);
+        double dotOpacity() {
+          final dot = find.descendant(
+            of: find.byWidgetPredicate(
+              (w) => w is Semantics && w.properties.label == '有新消息',
+            ),
+            matching: find.byType(Container),
+          );
+          final decoration =
+              tester.widget<Container>(dot).decoration! as BoxDecoration;
+          expect(decoration.boxShadow, isNull);
+          return decoration.color!.a;
+        }
+
+        await tester.pump(const Duration(milliseconds: 1000));
+        final opacity = dotOpacity();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(dotOpacity(), isNot(opacity));
         await tester.tap(jump);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 60));
@@ -296,6 +313,19 @@ void main() {
         expect(position.extentAfter, 0);
 
         position.jumpTo(200);
+        await advance();
+        await tester.tap(jump);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        final hold = await tester.startGesture(
+          tester.getCenter(find.byType(ListView).first),
+        );
+        final heldAt = position.pixels;
+        await advance();
+        expect(position.pixels, heldAt);
+        expect(position.extentAfter, greaterThan(120));
+        expect(jump, findsOneWidget);
+        await hold.up();
         await advance();
         await tester.tap(jump);
         await tester.pump();
@@ -405,6 +435,99 @@ void main() {
       expect(requests.last.alias, isNull);
       expect(find.text('在 测试项目 中开始工作'), findsOneWidget);
       expect(find.text(label), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Workspace alias retry clears its own notice and survives an older catalog response',
+    (tester) async {
+      final stale = Completer<DesktopReply>();
+      var reads = 0;
+      var attempts = 0;
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSessions) {
+          if (++reads == 2) return stale.future;
+          return _cliSessions();
+        }
+        if (cmd is DesktopCommandRenameWorkspace && ++attempts == 1) {
+          throw const PipeDisconnected();
+        }
+        if (cmd is DesktopCommandRenameSession) {
+          throw const BackendErrorRejected(reason: '会话标题保存失败');
+        }
+        return const DesktopReplyAccepted();
+      });
+      FlintSidebar sidebar() =>
+          tester.widget<FlintSidebar>(find.byType(FlintSidebar));
+      final project = sidebar().workspaces.single;
+      final chat = sidebar().sessions.first;
+      sidebar().onPinSession!(chat, true);
+      await tester.pump();
+      expect(reads, 2);
+      await sidebar().onRenameWorkspace!(project, '新名称');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('更新工作区别名失败'), findsOneWidget);
+      await sidebar().onRenameSession!(chat, '另一个标题');
+      await sidebar().onRenameWorkspace!(project, '新名称');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('更新工作区别名失败'), findsNothing);
+      expect(find.text('会话标题保存失败'), findsOneWidget);
+      stale.complete(_cliSessions());
+      await tester.pumpAndSettle();
+      expect(sidebar().workspaces.single.alias, '新名称');
+      sidebar().onPinSession!(chat, false);
+      await tester.pumpAndSettle();
+      expect(reads, 3);
+      expect(sidebar().workspaces.single.alias, isNull);
+    },
+  );
+
+  testWidgets(
+    'Workspace alias fits a registered MCP row at the character limit',
+    (tester) async {
+      final label = '中' * 64;
+      await _pumpShell(
+        tester,
+        (cmd) async => switch (cmd) {
+          DesktopCommandSessions() => DesktopReplySessions(
+            settings: _sampleSettings(),
+            sessions: const [],
+            workspaces: [
+              Workspace(
+                workspaceId: 1,
+                name: 'project',
+                rootPath: 'project',
+                alias: label,
+              ),
+            ],
+          ),
+          DesktopCommandMcpServers() => const DesktopReplyMcpServers(
+            servers: [
+              McpServer(
+                id: 'docs',
+                workspaceId: 1,
+                program: 'example',
+                arguments: [],
+                readOnly: true,
+              ),
+            ],
+          ),
+          _ => const DesktopReplyAccepted(),
+        },
+      );
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('MCP 服务'));
+      await tester.pumpAndSettle();
+      final text = tester.widget<Text>(
+        find.descendant(
+          of: find.byType(FlintSettings),
+          matching: find.text(label),
+        ),
+      );
+      expect(text.maxLines, 1);
+      expect(text.overflow, TextOverflow.ellipsis);
+      expect(find.text('stdio'), findsOneWidget);
     },
   );
 

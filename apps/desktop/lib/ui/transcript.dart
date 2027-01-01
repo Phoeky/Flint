@@ -226,13 +226,21 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     _jump.value = _JumpState.hidden;
     if (!MediaQuery.disableAnimationsOf(context)) {
       _returning = true;
+      final target = _scroll.position.maxScrollExtent;
       await _scroll.animateTo(
-        _scroll.position.maxScrollExtent,
+        target,
         duration: FlintMotion.normal,
         curve: FlintMotion.easeOut,
       );
-      if (!mounted || widget.session != session || !_returning) return;
+      if (!mounted || widget.session != session) return;
       _returning = false;
+      // A pointer hold completes animateTo even before a drag is reported.
+      if (!_scroll.hasClients) return;
+      final position = _scroll.position;
+      if (position.pixels < math.min(target, position.maxScrollExtent) - 0.5) {
+        _onScroll();
+        return;
+      }
     }
     // A virtualized list can revise its estimated extent during the animation.
     _followBottom();
@@ -340,80 +348,66 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                         }
                         return false;
                       },
-                      child: NotificationListener<UserScrollNotification>(
-                        onNotification: (notification) {
-                          if (notification.depth == 0 && _returning) {
-                            _returning = false;
-                            _onScroll();
-                          }
-                          return false;
-                        },
-                        child: ListView.builder(
-                          controller: _scroll,
-                          padding: EdgeInsets.fromLTRB(
-                            24,
-                            16,
-                            24,
-                            widget.bottomPadding,
-                          ),
-                          scrollCacheExtent: const ScrollCacheExtent.pixels(
-                            320,
-                          ),
-                          itemCount: count + (session.pageFailed ? 1 : 0),
-                          itemBuilder: (context, index) {
-                            if (session.pageFailed && index == 0) {
-                              return Padding(
-                                padding: const EdgeInsets.only(bottom: 16),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  spacing: 10,
-                                  children: [
-                                    Text(
-                                      '历史记录加载失败',
-                                      style: FlintText.style(
-                                        size: 13,
-                                        color: p.muted,
-                                      ),
+                      child: ListView.builder(
+                        controller: _scroll,
+                        padding: EdgeInsets.fromLTRB(
+                          24,
+                          16,
+                          24,
+                          widget.bottomPadding,
+                        ),
+                        scrollCacheExtent: const ScrollCacheExtent.pixels(320),
+                        itemCount: count + (session.pageFailed ? 1 : 0),
+                        itemBuilder: (context, index) {
+                          if (session.pageFailed && index == 0) {
+                            return Padding(
+                              padding: const EdgeInsets.only(bottom: 16),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                spacing: 10,
+                                children: [
+                                  Text(
+                                    '历史记录加载失败',
+                                    style: FlintText.style(
+                                      size: 13,
+                                      color: p.muted,
                                     ),
-                                    FlintButton(
-                                      label: '重试',
-                                      tonal: true,
-                                      height: 30,
-                                      fontSize: 12,
-                                      onPressed: () =>
-                                          unawaited(session.older()),
-                                    ),
-                                  ],
-                                ),
-                              );
-                            }
-                            final offset = session.pageFailed
-                                ? index - 1
-                                : index;
-                            // SessionController stores newest turn at index 0.
-                            final turn = session[count - 1 - offset];
-                            final isHead = offset == count - 1;
-                            return RepaintBoundary(
-                              child: Padding(
-                                padding: const EdgeInsets.only(bottom: 24),
-                                child: _TurnSection(
-                                  key: ValueKey(
-                                    '${turn.number}:${turn.turnId ?? ''}',
                                   ),
-                                  session: session,
-                                  turn: turn,
-                                  isHead: isHead,
-                                  onOpenInspector: widget.onOpenInspector,
-                                  onOpenChanges: widget.onOpenChanges,
-                                  onOpenFilePreview: widget.onOpenFilePreview,
-                                  onRetry: isHead && widget.onRetry != null
-                                      ? () => widget.onRetry!(turn.userText)
-                                      : null,
-                                ),
+                                  FlintButton(
+                                    label: '重试',
+                                    tonal: true,
+                                    height: 30,
+                                    fontSize: 12,
+                                    onPressed: () => unawaited(session.older()),
+                                  ),
+                                ],
                               ),
                             );
-                          },
-                        ),
+                          }
+                          final offset = session.pageFailed ? index - 1 : index;
+                          // SessionController stores newest turn at index 0.
+                          final turn = session[count - 1 - offset];
+                          final isHead = offset == count - 1;
+                          return RepaintBoundary(
+                            child: Padding(
+                              padding: const EdgeInsets.only(bottom: 24),
+                              child: _TurnSection(
+                                key: ValueKey(
+                                  '${turn.number}:${turn.turnId ?? ''}',
+                                ),
+                                session: session,
+                                turn: turn,
+                                isHead: isHead,
+                                onOpenInspector: widget.onOpenInspector,
+                                onOpenChanges: widget.onOpenChanges,
+                                onOpenFilePreview: widget.onOpenFilePreview,
+                                onRetry: isHead && widget.onRetry != null
+                                    ? () => widget.onRetry!(turn.userText)
+                                    : null,
+                              ),
+                            ),
+                          );
+                        },
                       ),
                     ),
                   ),
@@ -480,26 +474,9 @@ class _JumpButton extends StatelessWidget {
               right: 6,
               top: 6,
               child: IgnorePointer(
-                child: TweenAnimationBuilder<double>(
-                  tween: Tween(begin: 0, end: 1),
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : const Duration(milliseconds: 800),
-                  builder: (context, t, child) => Opacity(
-                    opacity: 1 - 0.65 * math.sin(math.pi * t),
-                    child: child,
-                  ),
-                  child: Semantics(
-                    label: '有新消息',
-                    child: Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: p.fg,
-                      ),
-                    ),
-                  ),
+                child: Semantics(
+                  label: '有新消息',
+                  child: _PulseDot(color: p.fg),
                 ),
               ),
             ),

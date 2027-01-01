@@ -2009,12 +2009,19 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 color: p.fg,
                               ),
                             ),
-                            Text(
-                              srv.workspaceId == null
-                                  ? '全局'
-                                  : (wsNames[srv.workspaceId] ??
-                                        '工作区 #${srv.workspaceId}'),
-                              style: FlintText.style(size: 11, color: p.muted),
+                            Flexible(
+                              child: Text(
+                                srv.workspaceId == null
+                                    ? '全局'
+                                    : (wsNames[srv.workspaceId] ??
+                                          '工作区 #${srv.workspaceId}'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FlintText.style(
+                                  size: 11,
+                                  color: p.muted,
+                                ),
+                              ),
                             ),
                             Text(
                               srv.endpoint != null ? 'SSE' : 'stdio',

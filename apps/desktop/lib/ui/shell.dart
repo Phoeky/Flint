@@ -112,6 +112,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     rightWidth: 380,
   );
   List<Workspace> _workspaces = const [];
+  int _aliasRevision = 0;
   List<ChatSession> _sessions = const [];
   int? _nextSessionsBefore;
   bool _loadingMoreSessions = false;
@@ -124,6 +125,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   bool _renamingTopTitle = false;
   String? _notice;
+  int? _aliasNoticeFor;
   String _lastNotice = '';
   Timer? _noticeTimer;
 
@@ -289,6 +291,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _bootstrap() async {
+    final revision = _aliasRevision;
     setState(() {
       _connecting = true;
       _statusMessage = null;
@@ -308,7 +311,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _settings = settings;
         _leftWidth = leftW;
         _rightWidth = rightW;
-        _workspaces = reply.workspaces ?? const [];
+        _restoreWorkspaces(reply.workspaces, revision);
         _sessions = reply.sessions;
         _restoreSessions(reply.sessions);
         _nextSessionsBefore = reply.nextBefore;
@@ -617,11 +620,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
-  void _showNotice(String message) {
+  void _showNotice(String message, {int? aliasNoticeFor}) {
     _noticeTimer?.cancel();
     if (!mounted) return;
     setState(() {
       _notice = message;
+      _aliasNoticeFor = aliasNoticeFor;
       _lastNotice = message;
     });
     _noticeTimer = Timer(const Duration(milliseconds: 2800), () {
@@ -629,14 +633,32 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     });
   }
 
+  void _restoreWorkspaces(List<Workspace>? projects, int revision) {
+    final incoming = projects ?? const <Workspace>[];
+    if (revision == _aliasRevision) {
+      _workspaces = incoming;
+      return;
+    }
+    // A catalog read on another pipe can finish after an acknowledged rename.
+    final current = {for (final ws in _workspaces) ws.workspaceId: ws.alias};
+    _workspaces = [
+      for (final ws in incoming)
+        if (current.containsKey(ws.workspaceId))
+          ws.withAlias(current[ws.workspaceId])
+        else
+          ws,
+    ];
+  }
+
   Future<void> _refreshSessionCatalog({bool includeArchived = false}) async {
+    final revision = _aliasRevision;
     try {
       final reply = await _exec(const DesktopCommandSessions());
       if (!mounted) return;
       if (reply is DesktopReplySessions) {
         setState(() {
           _settings = reply.settings;
-          _workspaces = reply.workspaces ?? const [];
+          _restoreWorkspaces(reply.workspaces, revision);
           _sessions = reply.sessions;
           _restoreSessions(reply.sessions);
           _nextSessionsBefore = reply.nextBefore;
@@ -826,7 +848,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   Future<void> _renameWorkspace(Workspace target, String? alias) async {
     if (!_renamingWorkspaces.add(target.workspaceId)) {
-      _showNotice('正在保存该工作区的别名，请稍后重试');
+      _showNotice('正在保存该工作区的别名，请稍后重试', aliasNoticeFor: target.workspaceId);
       return;
     }
     try {
@@ -840,24 +862,29 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       if (reply is! DesktopReplyAccepted) throw const FormatException();
       // Keep the loaded session pages and current CLI capabilities in place.
       setState(() {
+        if (_aliasNoticeFor == target.workspaceId) {
+          _noticeTimer?.cancel();
+          _aliasNoticeFor = null;
+          _notice = null;
+        }
+        _aliasRevision++;
         _workspaces = [
           for (final ws in _workspaces)
             if (ws.workspaceId == target.workspaceId)
-              Workspace(
-                workspaceId: ws.workspaceId,
-                name: ws.name,
-                rootPath: ws.rootPath,
-                cli: ws.cli,
-                alias: alias,
-              )
+              ws.withAlias(alias)
             else
               ws,
         ];
       });
     } on BackendErrorRejected catch (e) {
-      if (mounted) setState(() => _sendError = e.reason);
+      if (mounted) _showNotice(e.reason, aliasNoticeFor: target.workspaceId);
     } on Object {
-      if (mounted) setState(() => _sendError = '更新工作区别名失败，请检查 Daemon 连接');
+      if (mounted) {
+        _showNotice(
+          '更新工作区别名失败，请检查 Daemon 连接',
+          aliasNoticeFor: target.workspaceId,
+        );
+      }
     } finally {
       _renamingWorkspaces.remove(target.workspaceId);
     }
@@ -1004,6 +1031,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       final archived = _metaFor(id)?.archived == true;
       final visited = <int>{};
       while (mounted) {
+        final revision = _aliasRevision;
         final reply = await _exec(
           DesktopCommandSessions(
             before: before,
@@ -1014,7 +1042,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         if (reply is! DesktopReplySessions) throw const FormatException();
         final meta = reply.sessions.where((s) => s.sessionId == id).firstOrNull;
         if (meta != null) {
-          _workspaces = reply.workspaces ?? const [];
+          _restoreWorkspaces(reply.workspaces, revision);
           _settings = reply.settings;
           _replaceSessionMeta(meta);
           _needsSync.remove(id);

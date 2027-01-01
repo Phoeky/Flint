@@ -13,6 +13,14 @@ bool isComposingText(TextEditingValue value) =>
 
 extension WorkspaceLabel on Workspace {
   String get displayName => alias ?? name;
+
+  Workspace withAlias(String? value) => Workspace(
+    workspaceId: workspaceId,
+    name: name,
+    rootPath: rootPath,
+    cli: cli,
+    alias: value,
+  );
 }
 
 extension ModelCatalogExt on DesktopSettings {
