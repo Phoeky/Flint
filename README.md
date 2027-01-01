@@ -152,6 +152,8 @@ bash scripts/package-unix.sh --version 0.1.0-alpha
 <details>
 <summary><strong>Desktop Shortcuts</strong></summary>
 
+The first five shortcuts below are defaults. Change them in Settings → General & Shortcuts (常规与快捷键). Saving or restoring defaults takes effect immediately. When a text field has focus, editing shortcuts such as paste take precedence over conflicting custom bindings.
+
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl + N` | New session |
