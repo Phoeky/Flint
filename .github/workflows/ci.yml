@@ -130,6 +130,79 @@ jobs:
           ./scripts/build-installer.ps1 -Version ci-smoke -MakeNsisPath $compiler
           ./scripts/build-installer.ps1 -Version ci-smoke -ValidateOnly
 
+      - name: Smoke test silent install, default shortcuts, custom directory and uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Resolve-Path -LiteralPath 'dist\Flint-vci-smoke-windows-x64-setup.exe').Path
+          $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Flint'
+          $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Flint.lnk'
+          $startLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Flint.lnk'
+
+          function Wait-UninstallClean([string]$Dir) {
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              if (!(Test-Path $arp) -and !(Test-Path -LiteralPath $Dir) -and
+                  !(Test-Path -LiteralPath $desktopLnk) -and !(Test-Path -LiteralPath $startLnk)) {
+                return
+              }
+              Start-Sleep -Milliseconds 300
+            }
+            throw "Uninstall did not finish cleaning $Dir, shortcuts, or registry within 30s"
+          }
+
+          function Assert-Installed([string]$Dir) {
+            foreach ($rel in 'flint.exe', 'flint-daemon.exe', 'bin\flint.exe', 'Uninstall.exe') {
+              $p = Join-Path $Dir $rel
+              if (!(Test-Path -LiteralPath $p -PathType Leaf)) {
+                throw "Missing installed file: $p"
+              }
+            }
+            if (!(Test-Path $arp)) { throw "Missing uninstall registry entry" }
+            $reg = Get-ItemProperty $arp
+            if ($reg.InstallLocation -ne $Dir) {
+              throw "Expected InstallLocation '$Dir', got '$($reg.InstallLocation)'"
+            }
+            if ($reg.DisplayVersion -ne 'ci-smoke') {
+              throw "Unexpected DisplayVersion: $($reg.DisplayVersion)"
+            }
+            if ($reg.DesktopShortcut -ne 1 -or !(Test-Path -LiteralPath $desktopLnk -PathType Leaf)) {
+              throw "Default desktop shortcut was not created"
+            }
+            if ($reg.StartShortcut -ne 1 -or !(Test-Path -LiteralPath $startLnk -PathType Leaf)) {
+              throw "Default start menu shortcut was not created"
+            }
+          }
+
+          # 1. Default per-user directory install + uninstall
+          $defaultDir = Join-Path $env:LOCALAPPDATA 'Programs\Flint'
+          $p = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Default silent install failed with exit code $($p.ExitCode)" }
+          Assert-Installed $defaultDir
+          Start-Process -FilePath (Join-Path $defaultDir 'Uninstall.exe') -ArgumentList '/S' -Wait
+          Wait-UninstallClean $defaultDir
+
+          # 2. Custom directory with space (/D= must be last and unquoted per NSIS rules) + uninstall
+          $customDir = Join-Path $env:LOCALAPPDATA 'Temp\Flint Custom Smoke'
+          if (Test-Path -LiteralPath $customDir) { Remove-Item -LiteralPath $customDir -Recurse -Force }
+          $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$customDir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Custom dir silent install failed with exit code $($p.ExitCode)" }
+          Assert-Installed $customDir
+          if (Test-Path -LiteralPath $defaultDir) { throw "Default directory should not be created for custom /D install" }
+          Start-Process -FilePath (Join-Path $customDir 'Uninstall.exe') -ArgumentList '/S' -Wait
+          Wait-UninstallClean $customDir
+
+          # 3. Non-empty directory must be rejected without touching existing files
+          $dirtyDir = Join-Path $env:LOCALAPPDATA 'Temp\FlintDirtySmoke'
+          New-Item -ItemType Directory -Path $dirtyDir -Force | Out-Null
+          $keep = Join-Path $dirtyDir 'keep.txt'
+          Set-Content -LiteralPath $keep -Value 'user-file' -NoNewline
+          $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$dirtyDir" -Wait -PassThru
+          if ($p.ExitCode -eq 0) { throw "Non-empty directory install unexpectedly succeeded" }
+          if ((Get-Content -LiteralPath $keep -Raw) -ne 'user-file') { throw "Existing user file was modified" }
+          if (Test-Path $arp) { throw "Registry should not be written when install is rejected" }
+          Remove-Item -LiteralPath $dirtyDir -Recurse -Force
+          Write-Host 'NSIS silent install/uninstall smoke tests (default, custom, non-empty guard) passed.'
+
   unix-cross-check:
     name: ${{ matrix.name }} (Rust workspace and Dart protocol)
     strategy:
