@@ -84,7 +84,7 @@ echo "Locate and fix the failing unit tests" | flint send chat-1 --planner --ful
 
 | Command | Description |
 | --- | --- |
-| `flint approve <SESSION> <TASK_ID> <REQUEST_ID> --allow-once \| --deny` | Disclose and resolve a single L3 approval request |
+| `flint approve <SESSION> <TASK_ID> <REQUEST_ID> --allow-once \| --deny` | Disclose and resolve a single approval request |
 | `flint changes <SESSION> [--before N]` | Inspect changed files, diffs, and worktree bindings |
 | `flint check-worktree <SESSION> <TURN_ID>` | Verify worktree files against recorded native edits |
 | `flint undo <SESSION> <TURN_ID> [--confirm]` | Preview affected files, or roll back via turn snapshots with `--confirm` |

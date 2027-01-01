@@ -3516,7 +3516,7 @@ void main() {
       // Expand push form and trigger L3 push approval.
       await tester.tap(find.text('推送分支'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('发起 L3 推送审批'));
+      await tester.tap(find.text('发起推送审批'));
       await tester.pumpAndSettle();
 
       expect(find.text('待审批 · git_push'), findsOneWidget);
@@ -4702,6 +4702,77 @@ void main() {
       expect(find.text('19.6K / 120'), findsOneWidget);
       expect(find.text('推理 Token'), findsOneWidget);
       expect(find.text('40'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'User turn ruler shows hover preview, small upward scroll stops auto-follow, and inline bold+code renders cleanly',
+    (tester) async {
+      final ctrl = _makeController();
+      addTearDown(ctrl.dispose);
+      ctrl.synchronize(
+        HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            for (var i = 10; i >= 1; i--)
+              HistoryTurn(
+                number: i,
+                userText: '第 $i 轮标题\n检查 `src/app_$i.ts` 的状态',
+                assistantText: '已完成 **修复 `postMessage` 逻辑**。\n${'详情行\n' * 8}',
+                askState: AskState.answered,
+                taskId: 't-$i',
+                turnId: 'turn-$i',
+                artifacts: const [],
+              ),
+          ],
+        ),
+      );
+      ctrl.setCaughtUp(true);
+
+      await tester.binding.setSurfaceSize(const Size(1000, 720));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: FlintTranscript(session: ctrl, bottomPadding: 140),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. User turn ruler is visible and shows a border-only preview on hover.
+      final ruler = find.byKey(const ValueKey('user-turn-ruler'));
+      expect(ruler, findsOneWidget);
+      final rulerRect = tester.getRect(ruler);
+      expect(rulerRect.height, closeTo(110, 1));
+      expect(rulerRect.center.dy, closeTo(302, 1));
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      addTearDown(mouse.removePointer);
+      await mouse.addPointer(location: Offset.zero);
+      final rect = tester.getRect(ruler);
+      await mouse.moveTo(Offset(rect.center.dx, rect.top + 4));
+      await tester.pumpAndSettle();
+      final preview = find.byKey(const ValueKey('user-turn-ruler-preview'));
+      expect(preview, findsOneWidget);
+      final previewDec =
+          tester.widget<Container>(preview).decoration! as BoxDecoration;
+      expect(previewDec.boxShadow, isNull);
+      expect(find.text('第 1 轮标题'), findsWidgets);
+
+      // 2. Small upward scroll (< 120px) disengages auto-follow so metrics updates
+      //    do not yank the viewport back to the bottom.
+      final scrollable = tester.state<ScrollableState>(
+        find.byType(Scrollable).first,
+      );
+      final pos = scrollable.position;
+      expect(pos.extentAfter, 0);
+      pos.jumpTo((pos.maxScrollExtent - 50).clamp(0.0, pos.maxScrollExtent));
+      await tester.pump();
+      expect(pos.extentAfter, closeTo(50, 1.0));
+      ctrl.accept(_evt('s-1', 99, const PayloadTextDelta(text: '新输出\n')));
+      await tester.pump();
+      expect(pos.extentAfter, greaterThanOrEqualTo(49));
     },
   );
 }

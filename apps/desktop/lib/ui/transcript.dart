@@ -135,12 +135,14 @@ enum _JumpState { hidden, visible, unread }
 
 class _FlintTranscriptState extends State<FlintTranscript> {
   static const _jumpThreshold = 120.0;
+  static const _followThreshold = 6.0;
   final _scroll = ScrollController();
   final _jump = ValueNotifier(_JumpState.hidden);
   bool _follow = true;
   bool _returning = false;
   String _selectedText = '';
   int? _lastHead;
+  final Map<int, GlobalKey> _turnKeys = {};
 
   @override
   void initState() {
@@ -165,6 +167,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
       oldWidget.session.streamRevision.removeListener(_onStream);
       _follow = true;
       _returning = false;
+      _turnKeys.clear();
       _jump.value = _JumpState.hidden;
       _watchSession();
     }
@@ -183,8 +186,9 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   void _onScroll() {
     if (!_scroll.hasClients || _returning) return;
     final pos = _scroll.position;
-    _follow = pos.extentAfter <= _jumpThreshold;
-    if (_follow) {
+    _follow = pos.extentAfter <= _followThreshold;
+    final nearBottom = pos.extentAfter <= _jumpThreshold;
+    if (nearBottom) {
       _jump.value = _JumpState.hidden;
     } else if (_jump.value == _JumpState.hidden) {
       _jump.value = _JumpState.visible;
@@ -192,6 +196,72 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     if (pos.pixels <= 140 && widget.session.status == SessionStatus.online) {
       unawaited(widget.session.older());
     }
+  }
+
+  Future<void> _jumpToTurn(int offset, int count, int turnNumber) async {
+    if (!_scroll.hasClients || count <= 0) return;
+    final isLast = offset >= count - 1;
+    if (isLast) {
+      await _returnToBottom();
+      return;
+    }
+    _follow = false;
+    _returning = true;
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    try {
+      final existingCtx = _turnKeys[turnNumber]?.currentContext;
+      if (existingCtx != null && existingCtx.mounted) {
+        await _ensureTurnAtTop(
+          existingCtx,
+          duration: reduced ? Duration.zero : FlintMotion.fast,
+        );
+        return;
+      }
+      final maxExtent = _scroll.position.maxScrollExtent;
+      final fraction = count <= 1 ? 0.0 : offset / (count - 1);
+      final estimate = (maxExtent * fraction).clamp(0.0, maxExtent);
+      _scroll.jumpTo(estimate);
+      final settled = Completer<void>();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!settled.isCompleted) settled.complete();
+      });
+      await settled.future;
+      if (!mounted || !_scroll.hasClients) return;
+      final ctx = _turnKeys[turnNumber]?.currentContext;
+      if (ctx != null && ctx.mounted) {
+        await _ensureTurnAtTop(ctx, duration: Duration.zero);
+      }
+    } finally {
+      _returning = false;
+      if (mounted) _onScroll();
+    }
+  }
+
+  Future<void> _ensureTurnAtTop(
+    BuildContext turnContext, {
+    required Duration duration,
+  }) async {
+    await Scrollable.ensureVisible(
+      turnContext,
+      alignment: 0.0,
+      alignmentPolicy: ScrollPositionAlignmentPolicy.explicit,
+      duration: duration,
+      curve: FlintMotion.easeOut,
+    );
+    if (!mounted || !_scroll.hasClients || !turnContext.mounted) return;
+
+    final settled = Completer<void>();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!settled.isCompleted) settled.complete();
+    });
+    await settled.future;
+    if (!mounted || !_scroll.hasClients || !turnContext.mounted) return;
+    await Scrollable.ensureVisible(
+      turnContext,
+      alignment: 0.0,
+      alignmentPolicy: ScrollPositionAlignmentPolicy.explicit,
+      duration: Duration.zero,
+    );
   }
 
   void _onSession() {
@@ -254,189 +324,424 @@ class _FlintTranscriptState extends State<FlintTranscript> {
       builder: (context, _) {
         final session = widget.session;
         final count = session.length;
-        return Stack(
-          children: [
-            SelectionArea(
-              onSelectionChanged: (content) {
-                _selectedText = content?.plainText.trim() ?? '';
-              },
-              contextMenuBuilder: (context, regionState) {
-                final palette = FlintPalette.of(context);
-                final selected = _selectedText;
-                final hasText = selected.isNotEmpty;
-                final anchor = regionState.contextMenuAnchors.primaryAnchor;
-                final screen = MediaQuery.sizeOf(context);
-                final left = (anchor.dx - 80)
-                    .clamp(12.0, math.max(12.0, screen.width - 230.0))
-                    .toDouble();
-                final top = (anchor.dy - 48)
-                    .clamp(12.0, math.max(12.0, screen.height - 56.0))
-                    .toDouble();
-                return Stack(
-                  children: [
-                    Positioned(
-                      left: left,
-                      top: top,
-                      child: Material(
-                        color: palette.popover,
-                        borderRadius: BorderRadius.circular(11),
-                        child: Padding(
-                          padding: const EdgeInsets.all(4),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            spacing: 4,
-                            children: [
-                              if (hasText)
-                                FlintButton(
-                                  icon: FlintGlyph.copy,
-                                  label: '复制',
-                                  height: 30,
-                                  fontSize: 12.5,
-                                  iconSize: 14,
-                                  onPressed: () {
-                                    unawaited(
-                                      Clipboard.setData(
-                                        ClipboardData(text: selected),
-                                      ),
-                                    );
-                                    regionState.hideToolbar();
-                                  },
-                                ),
-                              if (hasText && widget.onQuoteSelection != null)
-                                FlintButton(
-                                  key: const ValueKey('selection-quote-btn'),
-                                  icon: FlintGlyph.quote,
-                                  label: '引用',
-                                  height: 30,
-                                  fontSize: 12.5,
-                                  iconSize: 14,
-                                  onPressed: () {
-                                    regionState.hideToolbar();
-                                    widget.onQuoteSelection!(selected);
-                                  },
-                                ),
-                              FlintButton(
-                                label: '全选',
-                                height: 30,
-                                fontSize: 12.5,
-                                onPressed: () => regionState.selectAll(
-                                  SelectionChangedCause.toolbar,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                );
-              },
-              child: Align(
-                alignment: Alignment.topCenter,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 808),
-                  child: RepaintBoundary(
-                    child: NotificationListener<ScrollMetricsNotification>(
-                      onNotification: (notification) {
-                        if (notification.depth == 0) {
-                          if (_follow) {
-                            _followBottom();
-                          } else if (notification.metrics.extentAfter <=
-                              _jumpThreshold) {
-                            _onScroll();
-                          }
-                        }
-                        return false;
-                      },
-                      child: ListView.builder(
-                        controller: _scroll,
-                        padding: EdgeInsets.fromLTRB(
-                          24,
-                          16,
-                          24,
-                          widget.bottomPadding,
-                        ),
-                        scrollCacheExtent: const ScrollCacheExtent.pixels(320),
-                        itemCount: count + (session.pageFailed ? 1 : 0),
-                        itemBuilder: (context, index) {
-                          if (session.pageFailed && index == 0) {
-                            return Padding(
-                              padding: const EdgeInsets.only(bottom: 16),
+        return LayoutBuilder(
+          builder: (context, viewport) {
+            final entries = <_RulerEntry>[
+              for (var offset = 0; offset < count; offset++)
+                if (session[count - 1 - offset].userText.trim().isNotEmpty)
+                  _RulerEntry(
+                    offset: offset,
+                    turnNumber: session[count - 1 - offset].number,
+                    text: session[count - 1 - offset].userText.trim(),
+                  ),
+            ];
+            return Stack(
+              children: [
+                SelectionArea(
+                  onSelectionChanged: (content) {
+                    _selectedText = content?.plainText.trim() ?? '';
+                  },
+                  contextMenuBuilder: (context, regionState) {
+                    final palette = FlintPalette.of(context);
+                    final selected = _selectedText;
+                    final hasText = selected.isNotEmpty;
+                    final anchor = regionState.contextMenuAnchors.primaryAnchor;
+                    final screen = MediaQuery.sizeOf(context);
+                    final left = (anchor.dx - 80)
+                        .clamp(12.0, math.max(12.0, screen.width - 230.0))
+                        .toDouble();
+                    final top = (anchor.dy - 48)
+                        .clamp(12.0, math.max(12.0, screen.height - 56.0))
+                        .toDouble();
+                    return Stack(
+                      children: [
+                        Positioned(
+                          left: left,
+                          top: top,
+                          child: Material(
+                            color: palette.popover,
+                            borderRadius: BorderRadius.circular(11),
+                            child: Padding(
+                              padding: const EdgeInsets.all(4),
                               child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                spacing: 10,
+                                mainAxisSize: MainAxisSize.min,
+                                spacing: 4,
                                 children: [
-                                  Text(
-                                    '历史记录加载失败',
-                                    style: FlintText.style(
-                                      size: 13,
-                                      color: p.muted,
+                                  if (hasText)
+                                    FlintButton(
+                                      icon: FlintGlyph.copy,
+                                      label: '复制',
+                                      height: 30,
+                                      fontSize: 12.5,
+                                      iconSize: 14,
+                                      onPressed: () {
+                                        unawaited(
+                                          Clipboard.setData(
+                                            ClipboardData(text: selected),
+                                          ),
+                                        );
+                                        regionState.hideToolbar();
+                                      },
                                     ),
-                                  ),
+                                  if (hasText &&
+                                      widget.onQuoteSelection != null)
+                                    FlintButton(
+                                      key: const ValueKey(
+                                        'selection-quote-btn',
+                                      ),
+                                      icon: FlintGlyph.quote,
+                                      label: '引用',
+                                      height: 30,
+                                      fontSize: 12.5,
+                                      iconSize: 14,
+                                      onPressed: () {
+                                        regionState.hideToolbar();
+                                        widget.onQuoteSelection!(selected);
+                                      },
+                                    ),
                                   FlintButton(
-                                    label: '重试',
-                                    tonal: true,
+                                    label: '全选',
                                     height: 30,
-                                    fontSize: 12,
-                                    onPressed: () => unawaited(session.older()),
+                                    fontSize: 12.5,
+                                    onPressed: () => regionState.selectAll(
+                                      SelectionChangedCause.toolbar,
+                                    ),
                                   ),
                                 ],
                               ),
-                            );
-                          }
-                          final offset = session.pageFailed ? index - 1 : index;
-                          // SessionController stores newest turn at index 0.
-                          final turn = session[count - 1 - offset];
-                          final isHead = offset == count - 1;
-                          return RepaintBoundary(
-                            child: Padding(
-                              padding: const EdgeInsets.only(bottom: 24),
-                              child: _TurnSection(
-                                key: ValueKey(
-                                  '${turn.number}:${turn.turnId ?? ''}',
-                                ),
-                                session: session,
-                                turn: turn,
-                                isHead: isHead,
-                                onOpenInspector: widget.onOpenInspector,
-                                onOpenChanges: widget.onOpenChanges,
-                                onOpenFilePreview: widget.onOpenFilePreview,
-                                onRetry: isHead && widget.onRetry != null
-                                    ? () => widget.onRetry!(turn.userText)
-                                    : null,
-                              ),
                             ),
-                          );
-                        },
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 808),
+                      child: RepaintBoundary(
+                        child: NotificationListener<ScrollMetricsNotification>(
+                          onNotification: (notification) {
+                            if (notification.depth == 0) {
+                              if (_follow) {
+                                _followBottom();
+                              } else if (notification.metrics.extentAfter <=
+                                  _jumpThreshold) {
+                                _onScroll();
+                              }
+                            }
+                            return false;
+                          },
+                          child: ListView.builder(
+                            controller: _scroll,
+                            padding: EdgeInsets.fromLTRB(
+                              24,
+                              16,
+                              24,
+                              widget.bottomPadding,
+                            ),
+                            scrollCacheExtent: const ScrollCacheExtent.pixels(
+                              320,
+                            ),
+                            itemCount: count + (session.pageFailed ? 1 : 0),
+                            itemBuilder: (context, index) {
+                              if (session.pageFailed && index == 0) {
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 16),
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    spacing: 10,
+                                    children: [
+                                      Text(
+                                        '历史记录加载失败',
+                                        style: FlintText.style(
+                                          size: 13,
+                                          color: p.muted,
+                                        ),
+                                      ),
+                                      FlintButton(
+                                        label: '重试',
+                                        tonal: true,
+                                        height: 30,
+                                        fontSize: 12,
+                                        onPressed: () =>
+                                            unawaited(session.older()),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                              }
+                              final offset = session.pageFailed
+                                  ? index - 1
+                                  : index;
+                              // SessionController stores newest turn at index 0.
+                              final turn = session[count - 1 - offset];
+                              final isHead = offset == count - 1;
+                              final turnKey = _turnKeys.putIfAbsent(
+                                turn.number,
+                                GlobalKey.new,
+                              );
+                              return RepaintBoundary(
+                                child: KeyedSubtree(
+                                  key: turnKey,
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(bottom: 24),
+                                    child: _TurnSection(
+                                      key: ValueKey(
+                                        '${turn.number}:${turn.turnId ?? ''}',
+                                      ),
+                                      session: session,
+                                      turn: turn,
+                                      isHead: isHead,
+                                      onOpenInspector: widget.onOpenInspector,
+                                      onOpenChanges: widget.onOpenChanges,
+                                      onOpenFilePreview:
+                                          widget.onOpenFilePreview,
+                                      onRetry: isHead && widget.onRetry != null
+                                          ? () => widget.onRetry!(turn.userText)
+                                          : null,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ),
-            Positioned(
-              right: 28,
-              bottom: math.max(20.0, widget.bottomPadding - 12),
-              child: ValueListenableBuilder(
-                valueListenable: _jump,
-                builder: (context, state, _) => IgnorePointer(
-                  ignoring: state == _JumpState.hidden,
-                  child: AnimatedSwitcher(
-                    duration: MediaQuery.disableAnimationsOf(context)
-                        ? Duration.zero
-                        : FlintMotion.fast,
-                    switchInCurve: FlintMotion.easeOut,
-                    child: state == _JumpState.hidden
-                        ? null
-                        : _JumpButton(
-                            unread: state == _JumpState.unread,
-                            onPressed: _returnToBottom,
+                if (entries.length >= 2 && viewport.maxWidth >= 680)
+                  Positioned(
+                    left: 8,
+                    top: 24,
+                    bottom: math.max(24.0, widget.bottomPadding),
+                    child: _UserTurnRuler(
+                      entries: entries,
+                      onSelect: (entry) => unawaited(
+                        _jumpToTurn(entry.offset, count, entry.turnNumber),
+                      ),
+                    ),
+                  ),
+                Positioned(
+                  right: 28,
+                  bottom: math.max(20.0, widget.bottomPadding - 12),
+                  child: ValueListenableBuilder(
+                    valueListenable: _jump,
+                    builder: (context, state, _) => IgnorePointer(
+                      ignoring: state == _JumpState.hidden,
+                      child: AnimatedSwitcher(
+                        duration: MediaQuery.disableAnimationsOf(context)
+                            ? Duration.zero
+                            : FlintMotion.fast,
+                        switchInCurve: FlintMotion.easeOut,
+                        transitionBuilder: (child, animation) =>
+                            FadeTransition(opacity: animation, child: child),
+                        layoutBuilder: (currentChild, previousChildren) =>
+                            currentChild ?? const SizedBox.shrink(),
+                        child: state == _JumpState.hidden
+                            ? null
+                            : _JumpButton(
+                                key: ValueKey(state),
+                                unread: state == _JumpState.unread,
+                                onPressed: _returnToBottom,
+                              ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+class _RulerEntry {
+  const _RulerEntry({
+    required this.offset,
+    required this.turnNumber,
+    required this.text,
+  });
+
+  final int offset;
+  final int turnNumber;
+  final String text;
+}
+
+class _UserTurnRuler extends StatefulWidget {
+  const _UserTurnRuler({required this.entries, required this.onSelect});
+
+  final List<_RulerEntry> entries;
+  final ValueChanged<_RulerEntry> onSelect;
+
+  @override
+  State<_UserTurnRuler> createState() => _UserTurnRulerState();
+}
+
+class _UserTurnRulerState extends State<_UserTurnRuler> {
+  int? _hovered;
+
+  static (String, String?) _splitPreview(String raw) {
+    final lines = raw
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    if (lines.isEmpty) return ('', null);
+    final title = lines.first;
+    final body = lines.length > 1 ? lines.skip(1).take(3).join('\n') : null;
+    return (title, body);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final entries = widget.entries;
+    final count = entries.length;
+    final hovered = _hovered != null && _hovered! < count ? _hovered : null;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxHeight = constraints.maxHeight;
+        const tickSlot = 11.0;
+        // Keep the compact shortcut group centered in the conversation area.
+        // Only a very long history needs to consume the full available height.
+        final totalHeight = math.min(maxHeight, count * tickSlot);
+        final step = count <= 1 ? tickSlot : totalHeight / count;
+        final rulerTop = (maxHeight - totalHeight) / 2;
+        final previewTop = hovered == null
+            ? 0.0
+            : (rulerTop + hovered * step - 18.0)
+                  .clamp(0.0, math.max(0.0, maxHeight - 110.0))
+                  .toDouble();
+
+        return SizedBox(
+          width: hovered != null ? 320 : 28,
+          height: maxHeight,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: MouseRegion(
+                  onExit: (_) => setState(() => _hovered = null),
+                  child: SizedBox(
+                    key: const ValueKey('user-turn-ruler'),
+                    width: 28,
+                    height: totalHeight,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (var i = 0; i < count; i++)
+                          SizedBox(
+                            height: step,
+                            width: 28,
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              onEnter: (_) => setState(() => _hovered = i),
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => widget.onSelect(entries[i]),
+                                child: Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: AnimatedContainer(
+                                    duration: reduced
+                                        ? Duration.zero
+                                        : const Duration(milliseconds: 140),
+                                    curve: FlintMotion.easeOut,
+                                    height: hovered == i ? 2.5 : 2.0,
+                                    width: switch (hovered == null
+                                        ? 99
+                                        : (i - hovered).abs()) {
+                                      0 => 20.0,
+                                      1 => 14.0,
+                                      2 => 10.5,
+                                      _ => 7.0,
+                                    },
+                                    decoration: BoxDecoration(
+                                      color: switch (hovered == null
+                                          ? 99
+                                          : (i - hovered).abs()) {
+                                        0 => p.fg,
+                                        1 => p.fg.withValues(alpha: 0.65),
+                                        2 => p.muted.withValues(alpha: 0.6),
+                                        _ => p.muted.withValues(alpha: 0.34),
+                                      },
+                                      borderRadius: BorderRadius.circular(1.5),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
+              if (hovered != null)
+                Positioned(
+                  left: 34,
+                  top: previewTop,
+                  child: IgnorePointer(
+                    child: Builder(
+                      builder: (context) {
+                        final (title, body) = _splitPreview(
+                          entries[hovered].text,
+                        );
+                        return Container(
+                          key: const ValueKey('user-turn-ruler-preview'),
+                          constraints: const BoxConstraints(maxWidth: 276),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.bg,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: p.divider),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            spacing: 4,
+                            children: [
+                              Text(
+                                title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: FlintText.style(
+                                  size: 13,
+                                  weight: FontWeight.w600,
+                                  color: p.fg,
+                                  height: 1.4,
+                                ),
+                              ),
+                              if (body != null && body.isNotEmpty)
+                                Text(
+                                  body,
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FlintText.style(
+                                    size: 12,
+                                    color: p.muted,
+                                    height: 1.45,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+            ],
+          ),
         );
       },
     );
@@ -444,7 +749,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
 }
 
 class _JumpButton extends StatelessWidget {
-  const _JumpButton({required this.unread, required this.onPressed});
+  const _JumpButton({super.key, required this.unread, required this.onPressed});
 
   final bool unread;
   final VoidCallback onPressed;
@@ -1320,21 +1625,28 @@ class _ThinkingStageState extends State<_ThinkingStage> {
             child: TextButton(
               onPressed: _toggle,
               style: ButtonStyle(
-                animationDuration: Duration.zero,
+                animationDuration: FlintMotion.fast,
+                mouseCursor: const WidgetStatePropertyAll(
+                  SystemMouseCursors.click,
+                ),
                 minimumSize: const WidgetStatePropertyAll(Size.zero),
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 visualDensity: VisualDensity.standard,
                 padding: const WidgetStatePropertyAll(
-                  EdgeInsets.symmetric(vertical: 4),
+                  EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                 ),
-                shape: const WidgetStatePropertyAll(RoundedRectangleBorder()),
+                shape: WidgetStatePropertyAll(
+                  RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
                 overlayColor: const WidgetStatePropertyAll(Colors.transparent),
                 backgroundColor: WidgetStateProperty.resolveWith((states) {
                   if (states.contains(WidgetState.pressed)) return p.pressed;
                   if (focused(states)) return p.active;
                   return states.contains(WidgetState.hovered)
                       ? p.hover
-                      : p.surface;
+                      : Colors.transparent;
                 }),
                 side: const WidgetStatePropertyAll(BorderSide.none),
                 foregroundColor: foreground,
@@ -1495,8 +1807,14 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _toggle,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
+              child: AnimatedContainer(
+                duration: FlintMotion.fast,
+                curve: FlintMotion.easeOut,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                decoration: BoxDecoration(
+                  color: _hovered ? p.hover : Colors.transparent,
+                  borderRadius: BorderRadius.circular(8),
+                ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   spacing: 6,

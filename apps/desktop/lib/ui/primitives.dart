@@ -737,38 +737,102 @@ class _FlintButtonState extends State<FlintButton>
         curve: FlintMotion.easeOut,
         child: base,
       ),
-      FlintGlyph.plus => AnimatedRotation(
-        turns: active ? 0.25 : 0.0,
-        duration: const Duration(milliseconds: 200),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.sun || FlintGlyph.moon => AnimatedRotation(
-        turns: active ? 0.08 : 0.0,
-        duration: const Duration(milliseconds: 220),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
       FlintGlyph.settings => AnimatedRotation(
-        turns: active ? 0.12 : 0.0,
+        turns: active ? 0.15 : 0.0,
         duration: const Duration(milliseconds: 220),
         curve: FlintMotion.easeOut,
         child: base,
       ),
-      FlintGlyph.search || FlintGlyph.bolt || FlintGlyph.spark => AnimatedScale(
-        scale: active ? 1.08 : 1.0,
+      FlintGlyph.plus || FlintGlyph.close => AnimatedScale(
+        scale: active ? 1.18 : 1.0,
         duration: const Duration(milliseconds: 160),
         curve: FlintMotion.easeOut,
         child: base,
       ),
-      FlintGlyph.arrowUp || FlintGlyph.folder => AnimatedSlide(
-        offset: active ? const Offset(0, -0.09) : Offset.zero,
+      FlintGlyph.sun || FlintGlyph.spark || FlintGlyph.bolt => AnimatedSlide(
+        offset: active ? const Offset(0, -0.08) : Offset.zero,
+        duration: const Duration(milliseconds: 180),
+        curve: FlintMotion.easeOut,
+        child: AnimatedScale(
+          scale: active ? 1.18 : 1.0,
+          duration: const Duration(milliseconds: 180),
+          curve: FlintMotion.easeOut,
+          child: base,
+        ),
+      ),
+      FlintGlyph.moon => AnimatedSlide(
+        offset: active ? const Offset(0, -0.10) : Offset.zero,
+        duration: const Duration(milliseconds: 180),
+        curve: FlintMotion.easeOut,
+        child: AnimatedRotation(
+          turns: active ? -0.06 : 0.0,
+          duration: const Duration(milliseconds: 180),
+          curve: FlintMotion.easeOut,
+          child: base,
+        ),
+      ),
+      FlintGlyph.search => AnimatedSlide(
+        offset: active ? const Offset(0.06, -0.06) : Offset.zero,
+        duration: const Duration(milliseconds: 170),
+        curve: FlintMotion.easeOut,
+        child: AnimatedScale(
+          scale: active ? 1.16 : 1.0,
+          duration: const Duration(milliseconds: 170),
+          curve: FlintMotion.easeOut,
+          child: base,
+        ),
+      ),
+      FlintGlyph.arrowUp => AnimatedSlide(
+        offset: active ? const Offset(0, -0.18) : Offset.zero,
         duration: const Duration(milliseconds: 160),
         curve: FlintMotion.easeOut,
         child: base,
       ),
-      FlintGlyph.download => AnimatedSlide(
-        offset: active ? const Offset(0, 0.09) : Offset.zero,
+      FlintGlyph.arrowDown || FlintGlyph.download => AnimatedSlide(
+        offset: active ? const Offset(0, 0.18) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.arrowLeft || FlintGlyph.sidebarLeft => AnimatedSlide(
+        offset: active ? const Offset(-0.16, 0) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.sidebarRight => AnimatedSlide(
+        offset: active ? const Offset(0.16, 0) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.pin || FlintGlyph.edit => AnimatedSlide(
+        offset: active ? const Offset(0.10, -0.10) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.archive => AnimatedSlide(
+        offset: active ? const Offset(0, 0.14) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.trash => AnimatedRotation(
+        turns: active ? -0.06 : 0.0,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.folder ||
+      FlintGlyph.copy ||
+      FlintGlyph.diff ||
+      FlintGlyph.plan ||
+      FlintGlyph.terminal ||
+      FlintGlyph.shield ||
+      FlintGlyph.branch ||
+      FlintGlyph.link => AnimatedSlide(
+        offset: active ? const Offset(0, -0.14) : Offset.zero,
         duration: const Duration(milliseconds: 160),
         curve: FlintMotion.easeOut,
         child: base,

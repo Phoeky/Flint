@@ -834,20 +834,46 @@ class _FlintSettingsState extends State<FlintSettings> {
               decoration: BoxDecoration(
                 color: p.elevated,
                 shape: BoxShape.circle,
+                border: Border.all(color: p.divider),
               ),
               child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: FlintIcon(
-                  switch (phase) {
-                    UpdatePhase.current ||
-                    UpdatePhase.ready => FlintGlyph.check,
-                    UpdatePhase.verifying => FlintGlyph.shield,
-                    UpdatePhase.downloading ||
-                    UpdatePhase.available => FlintGlyph.download,
-                    _ => FlintGlyph.refresh,
-                  },
-                  size: 20,
-                  color: p.fg,
+                padding: const EdgeInsets.all(11),
+                child: AnimatedSwitcher(
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 220),
+                  switchInCurve: const Interval(
+                    0.45,
+                    1.0,
+                    curve: FlintMotion.easeOut,
+                  ),
+                  switchOutCurve: const Interval(
+                    0.0,
+                    0.45,
+                    curve: FlintMotion.easeExit,
+                  ),
+                  child: checking || verifying
+                      ? FlintSpinner(
+                          key: ValueKey(
+                            verifying ? 'update-verifying' : 'update-checking',
+                          ),
+                          size: 20,
+                          strokeWidth: 1.8,
+                          color: p.fg,
+                          dashed: verifying,
+                        )
+                      : FlintIcon(
+                          switch (phase) {
+                            UpdatePhase.current ||
+                            UpdatePhase.ready => FlintGlyph.check,
+                            UpdatePhase.downloading ||
+                            UpdatePhase.available => FlintGlyph.download,
+                            _ => FlintGlyph.refresh,
+                          },
+                          key: ValueKey(phase),
+                          size: 20,
+                          color: p.fg,
+                        ),
                 ),
               ),
             ),
@@ -920,12 +946,37 @@ class _FlintSettingsState extends State<FlintSettings> {
                       },
                     ),
                   if (downloading || verifying)
-                    LinearProgressIndicator(
-                      value: verifying ? null : updates.progress,
-                      backgroundColor: p.divider,
-                      color: p.fg,
-                      minHeight: 4,
-                      borderRadius: BorderRadius.circular(2),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 6,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              verifying ? '正在校验完整性' : '下载进度',
+                              style: FlintText.style(size: 12, color: p.muted),
+                            ),
+                            if (downloading)
+                              Text(
+                                '${(updates.progress * 100).floor()}%',
+                                style: FlintText.style(
+                                  size: 12,
+                                  weight: FontWeight.w500,
+                                  color: p.fg,
+                                  monospace: true,
+                                ),
+                              ),
+                          ],
+                        ),
+                        LinearProgressIndicator(
+                          value: verifying ? null : updates.progress,
+                          backgroundColor: p.divider,
+                          color: p.fg,
+                          minHeight: 5,
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ],
                     ),
                 ],
               ),
@@ -935,17 +986,26 @@ class _FlintSettingsState extends State<FlintSettings> {
               style: FlintText.style(size: 13, height: 1.6, color: p.muted),
             ),
             if (state?.notes case final notes? when notes.isNotEmpty) ...[
-              const SizedBox(height: 28),
+              const SizedBox(height: 24),
               Text(
                 '更新说明',
                 style: FlintText.style(
-                  size: 16,
+                  size: 15,
                   weight: FontWeight.w600,
                   color: p.fg,
                 ),
               ),
-              const SizedBox(height: 12),
-              SelectionArea(child: FlintMarkdown(text: notes)),
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: p.divider),
+                ),
+                child: SelectionArea(child: FlintMarkdown(text: notes)),
+              ),
             ],
           ],
         );
@@ -1994,7 +2054,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         _SectionHeader(
           title: 'MCP 服务',
-          subtitle: '仅登记经人工审阅的可信本地 stdio 或回环 SSE 服务；工具调用默认纳入 Flint 三级权限守卫与 4 KiB 外置裁剪。',
+          subtitle: '仅添加经人工审阅的可信本地 stdio 或回环 SSE 服务；工具调用默认按当前权限确认。',
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             spacing: 8,
@@ -2181,7 +2241,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                 ),
                 _ToggleRow(
                   title: '声明为只读服务',
-                  subtitle: '仅对显式声明只读且非破坏性的简单参数工具放宽审批，其余仍强制 L3 单次审批。',
+                  subtitle: '仅对声明为只读且无副作用的工具免去重复确认，其余操作仍需单次审批。',
                   value: _mcpReadOnly,
                   onChanged: () => setState(() => _mcpReadOnly = !_mcpReadOnly),
                 ),
@@ -2492,33 +2552,22 @@ class _SectionHeader extends StatelessWidget {
   }
 }
 
-class _SettingsCard extends StatefulWidget {
+class _SettingsCard extends StatelessWidget {
   const _SettingsCard({required this.child});
   final Widget child;
-
-  @override
-  State<_SettingsCard> createState() => _SettingsCardState();
-}
-
-class _SettingsCardState extends State<_SettingsCard> {
-  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return Padding(
       padding: const EdgeInsets.only(bottom: 14),
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-          decoration: BoxDecoration(
-            color: _hovered ? p.popover : p.surface,
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: widget.child,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(14),
         ),
+        child: child,
       ),
     );
   }
