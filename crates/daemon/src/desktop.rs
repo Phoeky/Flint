@@ -1540,32 +1540,23 @@ impl Desktop {
                 Ok(DesktopReply::Accepted {})
             }
             DesktopCommand::SelectMode { session_id, mode } => {
-                let id = self.chat_id(&session_id)?;
-                self.reap()?;
-                if self.active.contains_key(&session_id) {
-                    return Err(rejected("请先结束当前轮次"));
-                }
-                // Legacy clients may narrow a policy, never widen an existing one.
-                let previous = self.owner.history.chat_mode(id).map_err(unavailable)?;
-                if previous.is_some_and(|old| old != mode)
-                    || matches!(mode, AgentMode::SandboxAuto | AgentMode::FullAuto)
-                {
-                    return Err(rejected("无法通过旧版模式指令更改会话权限"));
-                }
-                if mode != AgentMode::Ask
-                    && self
-                        .owner
-                        .history
-                        .chat_workspace(id)
-                        .map_err(unavailable)?
-                        .is_none()
-                {
+                let id = self.idle_chat(&session_id)?;
+                let db = &self.owner.history;
+                if mode != AgentMode::Ask && db.chat_workspace(id).map_err(unavailable)?.is_none() {
                     return Err(rejected("此模式需要绑定工作区"));
                 }
-                self.owner
-                    .history
-                    .select_mode(id, mode)
-                    .map_err(unavailable)?;
+                // Keep legacy Ask and Plan sessions locked to their original policy.
+                if let Some(previous) = db.chat_mode(id).map_err(unavailable)?
+                    && previous != mode
+                    && !matches!(
+                        (previous, mode),
+                        (AgentMode::SandboxAuto, AgentMode::FullAuto)
+                            | (AgentMode::FullAuto, AgentMode::SandboxAuto)
+                    )
+                {
+                    return Err(rejected("此会话的权限模式不支持切换"));
+                }
+                db.select_mode(id, mode).map_err(unavailable)?;
                 Ok(DesktopReply::Accepted {})
             }
             DesktopCommand::Control {

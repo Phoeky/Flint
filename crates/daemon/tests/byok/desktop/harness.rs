@@ -2452,6 +2452,133 @@ fn completed_write_must_still_match_at_verification() -> Test {
 }
 
 #[test]
+fn approval_mode_switch_restores_delete_approval_and_preserves_write_guards() -> Test {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    let target = root.join("inside.txt");
+    let outside = temp.path().join("outside.txt");
+    fs::write(&target, "original")?;
+    fs::write(&outside, "protected")?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    let select = |mode| Command::SelectMode {
+        session_id: session.clone(),
+        mode,
+    };
+    client.command(&select(AgentMode::FullAuto))?;
+    let worker = thread::spawn(move || {
+        let edit = (
+            "write_file",
+            json!({"path":"inside.txt","content":"updated","overwrite":true}),
+        );
+        #[cfg(windows)]
+        let actions = [
+            edit,
+            (
+                "run_workspace_command",
+                json!({"program":"where","args":["/?"],"max_output_bytes":128}),
+            ),
+        ];
+        #[cfg(not(windows))]
+        let actions = [edit];
+        respond(&listener, &calls(&actions));
+        let result = respond(&listener, &full_body());
+        #[cfg(windows)]
+        assert!(result["messages"].to_string().contains("exit_code=0"));
+        assert!(result["messages"].to_string().contains("inside.txt"));
+        for path in ["../outside.txt", "inside.txt"] {
+            respond(&listener, &calls(&[("delete_file", json!({"path":path}))]));
+            respond(&listener, &full_body());
+        }
+    });
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    client.command(&send(&session, "auto", "修改项目内文件"))?;
+    let mut checkpoint = false;
+    workflow(&mut client, &mut cursor, |event| {
+        assert!(!matches!(event, Payload::ApprovalRequested { .. }));
+        checkpoint |= matches!(event, Payload::CheckpointSaved { .. });
+        completed(event)
+    })?;
+    assert!(checkpoint);
+    assert_eq!(fs::read_to_string(&target)?, "updated");
+    client.command(&Command::Undo {
+        session_id: session.clone(),
+        turn_id: "auto".into(),
+    })?;
+    assert_eq!(fs::read_to_string(&target)?, "original");
+
+    client.command(&send(&session, "outside", "检查目录边界"))?;
+    let failed = |event| {
+        matches!(
+            event,
+            Payload::TaskStateChanged {
+                state: TaskState::Failed
+            }
+        )
+    };
+    workflow(&mut client, &mut cursor, |event| {
+        assert!(!matches!(
+            event,
+            Payload::ApprovalRequested { .. } | Payload::CheckpointSaved { .. }
+        ));
+        failed(event)
+    })?;
+    assert_eq!(fs::read_to_string(&outside)?, "protected");
+
+    client.command(&select(AgentMode::SandboxAuto))?;
+    client.command(&send(&session, "supervised", "删除项目内文件"))?;
+    let mut ticket = None;
+    workflow(&mut client, &mut cursor, |event| {
+        if let Payload::ApprovalRequested {
+            request_id,
+            operation,
+            target,
+            ..
+        } = event
+        {
+            assert_eq!(operation, "delete_file");
+            assert!(target.ends_with("inside.txt"));
+            ticket = Some(request_id);
+        }
+        ticket.is_some()
+    })?;
+    assert!(matches!(
+        client.command(&select(AgentMode::FullAuto)),
+        Err(LocalIpcError::Backend(BackendError::Rejected { reason }))
+            if reason == "请先结束此会话的当前任务或审批"
+    ));
+    let Reply::Sessions { sessions, .. } = client.command(&Command::Sessions {
+        before: None,
+        archived: None,
+    })?
+    else {
+        panic!("catalog")
+    };
+    assert_eq!(sessions[0].mode, Some(AgentMode::SandboxAuto));
+    assert_eq!(fs::read_to_string(&target)?, "original");
+    client.command(&Command::Control {
+        session_id: session,
+        command: BackendControl::Reply {
+            task_id: "supervised".into(),
+            request_id: ticket.expect("delete approval"),
+            approved: false,
+        },
+    })?;
+    workflow(&mut client, &mut cursor, failed)?;
+    worker.join().expect("mock provider");
+    assert_eq!(fs::read_to_string(&target)?, "original");
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn deletion_requires_one_shot_reply_and_binary_restore_is_exact() -> Test {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("project");

@@ -502,6 +502,89 @@ fn workspace_alias_only_changes_the_catalog_display_name() -> Test {
 }
 
 #[test]
+fn approval_modes_are_isolated_per_session_and_survive_restart() -> Test {
+    use flint_protocol::AgentMode;
+    let temp = tempfile::tempdir()?;
+    let store = temp.path().join("store");
+    let root = temp.path().join("project");
+    std::fs::create_dir(&root)?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let Reply::WorkspaceAdded { workspace } = client.command(&Command::AddWorkspace {
+        root_path: root.to_string_lossy().into_owned(),
+    })?
+    else {
+        panic!("workspace")
+    };
+    let mut create = |workspace_id| -> Result<String, LocalIpcError> {
+        let Reply::Created { session } = client.command(&Command::Create { workspace_id })? else {
+            panic!("session")
+        };
+        assert_eq!(session.mode, None);
+        Ok(session.session_id)
+    };
+    let a = create(Some(workspace.workspace_id))?;
+    let b = create(Some(workspace.workspace_id))?;
+    let unbound = create(None)?;
+    let select = |id: &str, mode| Command::SelectMode {
+        session_id: id.into(),
+        mode,
+    };
+    for mode in [AgentMode::FullAuto, AgentMode::SandboxAuto, AgentMode::Plan] {
+        assert!(matches!(
+            client.command(&select(&unbound, mode)),
+            Err(LocalIpcError::Backend(BackendError::Rejected { reason }))
+                if reason == "此模式需要绑定工作区"
+        ));
+    }
+    client.command(&select(&unbound, AgentMode::Ask))?;
+    client.command(&select(&a, AgentMode::SandboxAuto))?;
+    client.command(&select(&b, AgentMode::SandboxAuto))?;
+    client.command(&select(&a, AgentMode::FullAuto))?;
+    let check_catalog = |client: &mut LocalHistoryClient| -> Test {
+        let Reply::Sessions { sessions, .. } = client.command(&Command::Sessions {
+            before: None,
+            archived: None,
+        })?
+        else {
+            panic!("catalog")
+        };
+        let mode = |id: &str| {
+            sessions
+                .iter()
+                .find(|s| s.session_id == id)
+                .and_then(|s| s.mode)
+        };
+        assert_eq!(mode(&a), Some(AgentMode::FullAuto));
+        assert_eq!(mode(&b), Some(AgentMode::SandboxAuto));
+        assert_eq!(mode(&unbound), Some(AgentMode::Ask));
+        Ok(())
+    };
+    check_catalog(&mut client)?;
+    drop(client);
+    server.shutdown()?;
+
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    check_catalog(&mut client)?;
+    assert!(matches!(
+        client.command(&Command::Send {
+            session_id: b.clone(),
+            mode: Some(AgentMode::FullAuto),
+            turn_id: "stale".into(),
+            role: ModelRole::Executor,
+            prompt: "check".into(),
+        }),
+        Err(LocalIpcError::Backend(BackendError::Rejected { reason }))
+            if reason == "会话权限已变化，请刷新后重试"
+    ));
+    check_catalog(&mut client)?;
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn workspace_chats_restore_choices_and_use_only_their_current_rules_and_quote() -> Test {
     use flint_protocol::ReasoningEffort;
     let temp = tempfile::tempdir()?;

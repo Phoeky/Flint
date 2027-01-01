@@ -144,7 +144,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   final _drafts = <String?, TextEditingValue>{};
   final _draftImages = <String?, List<PendingImage>>{};
   final _draftQuotes = <String?, List<PendingQuote>>{};
-  AgentMode _approvalMode = AgentMode.sandboxAuto;
+  AgentMode _draftApprovalMode = AgentMode.sandboxAuto;
+  final _approvalModes = <String, ({int revision, AgentMode? mode})>{};
+  int _modeRevision = 0;
   int _imageSeq = 0;
   int _quoteSeq = 0;
   final _sending = <String?>{};
@@ -173,6 +175,30 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   Future<DesktopReply> _exec(DesktopCommand cmd) =>
       (widget.command ?? HistoryPipe.command)(cmd);
+
+  AgentMode get _currentApprovalMode {
+    final id = _selectedSessionId;
+    if (id == null) return _draftApprovalMode;
+    return _approvalModes[id]?.mode ?? AgentMode.sandboxAuto;
+  }
+
+  Future<DesktopReplySessions> _readSessions(
+    DesktopCommandSessions cmd, {
+    String? only,
+  }) async {
+    final revision = ++_modeRevision;
+    final reply = await _exec(cmd);
+    if (reply is! DesktopReplySessions) throw const FormatException();
+    // A read on another pipe may predate a confirmed change or a newer read.
+    for (final session in reply.sessions) {
+      final id = session.sessionId;
+      if (only != null && only != id) continue;
+      if ((_approvalModes[id]?.revision ?? 0) < revision) {
+        _approvalModes[id] = (revision: revision, mode: session.mode);
+      }
+    }
+    return reply;
+  }
 
   @override
   void initState() {
@@ -295,11 +321,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _statusMessage = null;
     });
     try {
-      final reply = await _exec(const DesktopCommandSessions());
+      final reply = await _readSessions(const DesktopCommandSessions());
       if (!mounted) return;
-      if (reply is! DesktopReplySessions) {
-        throw const FormatException('Unexpected sessions reply');
-      }
       final settings = reply.settings;
       final leftW = settings.leftWidth.toDouble().clamp(_minLeft, _maxLeft);
       final rightW = settings.rightWidth.toDouble().clamp(_minRight, _maxRight);
@@ -566,6 +589,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     setState(() {
       _switchDir = -1.0;
       _showSession(null);
+      _draftApprovalMode = AgentMode.sandboxAuto;
       if (targetWs != null) {
         _chooseWorkspace(targetWs);
       }
@@ -602,15 +626,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (before == null || _loadingMoreSessions) return;
     setState(() => _loadingMoreSessions = true);
     try {
-      final reply = await _exec(DesktopCommandSessions(before: before));
+      final reply = await _readSessions(DesktopCommandSessions(before: before));
       if (!mounted) return;
-      if (reply is DesktopReplySessions) {
-        setState(() {
-          _sessions = [..._sessions, ...reply.sessions];
-          _restoreSessions(reply.sessions);
-          _nextSessionsBefore = reply.nextBefore;
-        });
-      }
+      setState(() {
+        _sessions = [..._sessions, ...reply.sessions];
+        _restoreSessions(reply.sessions);
+        _nextSessionsBefore = reply.nextBefore;
+      });
     } on Object {
       // Keep current list
     } finally {
@@ -651,23 +673,21 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   Future<void> _refreshSessionCatalog({bool includeArchived = false}) async {
     final revision = _aliasRevision;
     try {
-      final reply = await _exec(const DesktopCommandSessions());
+      final reply = await _readSessions(const DesktopCommandSessions());
       if (!mounted) return;
-      if (reply is DesktopReplySessions) {
-        setState(() {
-          _settings = reply.settings;
-          _restoreWorkspaces(reply.workspaces, revision);
-          _sessions = reply.sessions;
-          _restoreSessions(reply.sessions);
-          _nextSessionsBefore = reply.nextBefore;
-          if (_draftWorkspace != null &&
-              !_workspaces.any(
-                (w) => w.workspaceId == _draftWorkspace!.workspaceId,
-              )) {
-            _draftWorkspace = _workspaces.firstOrNull;
-          }
-        });
-      }
+      setState(() {
+        _settings = reply.settings;
+        _restoreWorkspaces(reply.workspaces, revision);
+        _sessions = reply.sessions;
+        _restoreSessions(reply.sessions);
+        _nextSessionsBefore = reply.nextBefore;
+        if (_draftWorkspace != null &&
+            !_workspaces.any(
+              (w) => w.workspaceId == _draftWorkspace!.workspaceId,
+            )) {
+          _chooseWorkspace(_workspaces.firstOrNull);
+        }
+      });
       if (includeArchived || _archivedExpanded) {
         await _loadArchivedSessions();
       }
@@ -680,15 +700,15 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (_loadingArchived) return;
     setState(() => _loadingArchived = true);
     try {
-      final reply = await _exec(const DesktopCommandSessions(archived: true));
+      final reply = await _readSessions(
+        const DesktopCommandSessions(archived: true),
+      );
       if (!mounted) return;
-      if (reply is DesktopReplySessions) {
-        setState(() {
-          _archivedSessions = reply.sessions;
-          _restoreSessions(reply.sessions);
-          _nextArchivedBefore = reply.nextBefore;
-        });
-      }
+      setState(() {
+        _archivedSessions = reply.sessions;
+        _restoreSessions(reply.sessions);
+        _nextArchivedBefore = reply.nextBefore;
+      });
     } on Object {
       // Keep current archived list.
     } finally {
@@ -709,17 +729,15 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (before == null || _loadingMoreArchived) return;
     setState(() => _loadingMoreArchived = true);
     try {
-      final reply = await _exec(
+      final reply = await _readSessions(
         DesktopCommandSessions(before: before, archived: true),
       );
       if (!mounted) return;
-      if (reply is DesktopReplySessions) {
-        setState(() {
-          _archivedSessions = [..._archivedSessions, ...reply.sessions];
-          _restoreSessions(reply.sessions);
-          _nextArchivedBefore = reply.nextBefore;
-        });
-      }
+      setState(() {
+        _archivedSessions = [..._archivedSessions, ...reply.sessions];
+        _restoreSessions(reply.sessions);
+        _nextArchivedBefore = reply.nextBefore;
+      });
     } on Object {
       // Keep current archived list.
     } finally {
@@ -832,6 +850,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _draftQuotes.remove(target.sessionId);
       _selectionErrors.remove(target.sessionId);
       _plannerSessions.remove(target.sessionId);
+      _approvalModes.remove(target.sessionId);
       if (_selectedSessionId == target.sessionId) {
         setState(() => _showSession(null));
       }
@@ -955,8 +974,28 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   void _chooseWorkspace(Workspace? ws) {
-    if (_draftWorkspace?.workspaceId != ws?.workspaceId) _draftCli = false;
+    if (_draftWorkspace?.workspaceId != ws?.workspaceId) {
+      _draftCli = false;
+      _draftApprovalMode = AgentMode.sandboxAuto;
+    }
     _draftWorkspace = ws;
+  }
+
+  void _selectApprovalMode(AgentMode mode) {
+    if (_activeCli ||
+        _activeWorkspace == null ||
+        _changing ||
+        _sendingHere ||
+        _needsSync.contains(_selectedSessionId) ||
+        _activeController?.generating.value != null) {
+      return;
+    }
+    final meta = _activeMeta;
+    if (meta == null) {
+      setState(() => _draftApprovalMode = mode);
+    } else {
+      unawaited(_confirmSelection(meta, mode: mode));
+    }
   }
 
   void _togglePlanner(bool on) {
@@ -1026,18 +1065,18 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     setState(() {});
     try {
       int? before;
-      final archived = _metaFor(id)?.archived == true;
+      var archived = _metaFor(id)?.archived == true;
       final visited = <int>{};
       while (mounted) {
         final revision = _aliasRevision;
-        final reply = await _exec(
+        final reply = await _readSessions(
           DesktopCommandSessions(
             before: before,
             archived: archived ? true : null,
           ),
+          only: id,
         );
         if (!mounted) return;
-        if (reply is! DesktopReplySessions) throw const FormatException();
         final meta = reply.sessions.where((s) => s.sessionId == id).firstOrNull;
         if (meta != null) {
           _restoreWorkspaces(reply.workspaces, revision);
@@ -1048,13 +1087,20 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           return;
         }
         final next = reply.nextBefore;
+        // Search results can also refer to an unloaded archived session.
+        if (next == null && !archived) {
+          archived = true;
+          before = null;
+          visited.clear();
+          continue;
+        }
         if (next == null || next == 0 || !visited.add(next)) {
           throw const FormatException('Missing session');
         }
         before = next;
       }
     } on Object {
-      if (mounted) _selectionNotice(id, '会话引擎待确认，请重新同步后发送');
+      if (mounted) _selectionNotice(id, '会话引擎与权限待确认，请重新同步后发送');
     } finally {
       if (mounted) setState(() => _selecting.remove(id));
     }
@@ -1093,6 +1139,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     ModelRef? model,
     bool cli = false,
     bool? planner,
+    AgentMode? mode,
   }) async {
     final id = meta.sessionId;
     if (!_selecting.add(id)) return false;
@@ -1127,6 +1174,18 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           cli: cli,
         );
       }
+      if (mode != null) {
+        await accept(DesktopCommandSelectMode(sessionId: id, mode: mode));
+        if (!mounted) return false;
+        _approvalModes[id] = (revision: ++_modeRevision, mode: mode);
+        final current = _metaFor(id) ?? meta;
+        _updateSelection(
+          current,
+          current.model,
+          _plannerSessions.contains(id),
+          cli: current.cli == true,
+        );
+      }
       return !_needsSync.contains(id);
     } on BackendErrorRejected catch (error) {
       if (mounted) _selectionNotice(id, error.reason);
@@ -1141,7 +1200,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         if (_needsSync.contains(id)) {
           await _resync(id);
           if (mounted && !_needsSync.contains(id)) {
-            setState(() => _selectionNotice(id, '切换确认丢失，已同步会话。请核对当前引擎后发送。'));
+            setState(() => _selectionNotice(id, '切换确认丢失，已同步会话。请核对当前引擎和权限后发送。'));
           }
         }
       }
@@ -1165,7 +1224,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         model: model,
         cli: cli,
         planner: planner,
-        mode: current.mode,
+        mode: _approvalModes[id]?.mode,
         pinned: current.pinned,
         archived: current.archived,
       ),
@@ -1178,11 +1237,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       for (final s in sessions)
         if (s.sessionId == updated.sessionId) updated else s,
     ];
-    if (updated.archived == true) {
-      _archivedSessions = replace(_archivedSessions);
-    } else {
-      _sessions = replace(_sessions);
-    }
+    // A search hit can be in the sidebar before its archive status is known.
+    _sessions = replace(_sessions);
+    _archivedSessions = replace(_archivedSessions);
   }
 
   void _persistWidths() {
@@ -1214,6 +1271,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
     final planner = !cli && _orchestrating;
     final model = _activeModel;
+    // Capture the displayed policy before creating a chat or uploading images.
+    // A conflicting saved policy must be rejected, even after switching tabs.
+    final sendMode = !cli && _activeWorkspace != null
+        ? _currentApprovalMode
+        : null;
     var id = _selectedSessionId;
     setState(() {
       _sending.add(id);
@@ -1238,6 +1300,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           _sending.remove(null);
           _sending.add(id);
           _draftCli = false;
+          _draftApprovalMode = AgentMode.sandboxAuto;
           _plannerSessions.remove(null);
           if (_selectedSessionId == null) {
             _activeMeta = meta;
@@ -1252,12 +1315,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           }
         });
         _ensureController(meta);
-        if (cli || model != null || planner) {
+        if (cli || model != null || planner || sendMode != null) {
           final confirmed = await _confirmSelection(
             meta,
             cli: cli,
             model: cli ? null : model,
             planner: planner ? true : null,
+            mode: sendMode,
           );
           if (!mounted || !confirmed) return;
         }
@@ -1271,10 +1335,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       final effectivePrompt = quotes.isEmpty
           ? prompt
           : '${[for (final q in quotes) q.isFile ? '[针对文件 ${q.text}]' : '[引用]\n${q.text}'].join('\n\n')}\n\n$prompt';
-      final sendMode =
-          (!cli && _activeWorkspace != null && _activeMeta?.mode == null)
-          ? _approvalMode
-          : null;
       final uploadedIds = <String>[];
       final DesktopReply reply;
       if (cli) {
@@ -2395,9 +2455,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               onPasteImage: _pasteClipboardImages,
               attachedQuotes: _draftQuotes[_selectedSessionId] ?? const [],
               onRemoveQuote: _removeQuote,
-              approvalMode: _approvalMode,
-              onSelectApprovalMode: (mode) =>
-                  setState(() => _approvalMode = mode),
+              approvalMode: _currentApprovalMode,
+              onSelectApprovalMode: _selectApprovalMode,
               promptTemplates: _promptTemplates,
             ),
           ],
@@ -2540,9 +2599,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     );
     setState(() => _sessions = [fallback, ..._sessions]);
     _selectSession(fallback);
-    if (_nextSessionsBefore != null && _settings.routing.planner != null) {
-      unawaited(_reconnect(hit.sessionId));
-    }
+    unawaited(_reconnect(hit.sessionId));
   }
 
   void _appendDraftImages(List<PendingImage> added) {

@@ -812,6 +812,256 @@ void main() {
     expect(find.text('目录内容').hitTestable(), findsOneWidget);
   });
 
+  group('Session approval mode', () {
+    final picker = find.byKey(const ValueKey('approval-mode-picker'));
+    final modes = <String, AgentMode?>{};
+    final commands = <DesktopCommand>[];
+    setUp(() {
+      commands.clear();
+      modes.clear();
+      modes['a'] = null;
+      modes['b'] = AgentMode.sandboxAuto;
+    });
+
+    DesktopReplySessions catalog() => DesktopReplySessions(
+      settings: _sampleSettings(withPlanner: false),
+      workspaces: _cliSessions().workspaces,
+      sessions: [
+        for (final entry in modes.entries)
+          ChatSession(
+            sessionId: entry.key,
+            label: '会话 ${entry.key}',
+            workspaceId: 1,
+            mode: entry.value,
+            after: WireU64('0'),
+          ),
+      ],
+    );
+
+    Future<DesktopReply> command(DesktopCommand cmd) async {
+      commands.add(cmd);
+      if (cmd is DesktopCommandSessions) return catalog();
+      if (cmd is DesktopCommandSelectMode) modes[cmd.sessionId] = cmd.mode;
+      return const DesktopReplyAccepted();
+    }
+
+    Future<void> choose(WidgetTester tester, String option) async {
+      await tester.tap(picker);
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('$option ·'));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> open(WidgetTester tester, String id) async {
+      await tester.tap(
+        find.descendant(
+          of: find.byType(FlintSidebar),
+          matching: find.text('会话 $id'),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    void refresh(WidgetTester tester) {
+      final sidebar = tester.widget<FlintSidebar>(find.byType(FlintSidebar));
+      sidebar.onPinSession!(sidebar.sessions.first, true);
+    }
+
+    testWidgets('follows switches, restart and a refreshed catalog', (
+      tester,
+    ) async {
+      await _pumpShell(tester, command);
+      await open(tester, 'a');
+      expect(find.text('受控审批'), findsOneWidget);
+      await choose(tester, '自主执行');
+      final selected = commands.whereType<DesktopCommandSelectMode>().single;
+      expect((selected.sessionId, selected.mode), ('a', AgentMode.fullAuto));
+      expect(find.text('自主执行'), findsOneWidget);
+      await open(tester, 'b');
+      expect(find.text('受控审批'), findsOneWidget);
+      await open(tester, 'a');
+      expect(find.text('自主执行'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _pumpShell(tester, command);
+      expect(find.text('受控审批'), findsOneWidget);
+      await open(tester, 'a');
+      expect(find.text('自主执行'), findsOneWidget);
+      await open(tester, 'b');
+      expect(find.text('受控审批'), findsOneWidget);
+      modes['b'] = AgentMode.fullAuto;
+      refresh(tester);
+      await tester.pumpAndSettle();
+      expect(find.text('自主执行'), findsOneWidget);
+      await choose(tester, '受控审批');
+      expect(modes, {'a': AgentMode.fullAuto, 'b': AgentMode.sandboxAuto});
+      expect(commands.whereType<DesktopCommandSelectMode>(), hasLength(2));
+      await tester.enterText(find.byType(TextField).last, '检查');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pumpAndSettle();
+      final sent = commands.whereType<DesktopCommandSend>().single;
+      expect((sent.sessionId, sent.mode), ('b', AgentMode.sandboxAuto));
+    });
+
+    testWidgets('sends the draft policy only to its new chat after switching', (
+      tester,
+    ) async {
+      final created = Completer<DesktopReply>();
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandCreate) return created.future;
+        return command(cmd);
+      });
+      await choose(tester, '自主执行');
+      await tester.enterText(find.byType(TextField).last, '新会话');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pump();
+      await open(tester, 'b');
+      expect(find.text('受控审批'), findsOneWidget);
+      created.complete(
+        DesktopReplyCreated(
+          session: ChatSession(
+            sessionId: 'new',
+            label: '新会话',
+            workspaceId: 1,
+            after: WireU64('0'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final selected = commands.whereType<DesktopCommandSelectMode>().single;
+      final sent = commands.whereType<DesktopCommandSend>().single;
+      expect((selected.sessionId, selected.mode), ('new', AgentMode.fullAuto));
+      expect((sent.sessionId, sent.mode), ('new', AgentMode.fullAuto));
+      expect(commands.indexOf(selected), lessThan(commands.indexOf(sent)));
+      expect(find.text('受控审批'), findsOneWidget);
+      expect(modes['b'], AgentMode.sandboxAuto);
+    });
+
+    testWidgets('retains the draft and stops the first send on refusal', (
+      tester,
+    ) async {
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandCreate) {
+          return DesktopReplyCreated(
+            session: ChatSession(
+              sessionId: 'new',
+              label: '新会话',
+              workspaceId: 1,
+              after: WireU64('0'),
+            ),
+          );
+        }
+        if (cmd is DesktopCommandSelectMode) {
+          throw const BackendErrorRejected(reason: '此模式需要绑定工作区');
+        }
+        return command(cmd);
+      });
+      await choose(tester, '自主执行');
+      await tester.enterText(find.byType(TextField).last, '保留我的草稿');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送 (Enter)'));
+      await tester.pumpAndSettle();
+      expect(commands.whereType<DesktopCommandSend>(), isEmpty);
+      expect(find.text('保留我的草稿'), findsOneWidget);
+      expect(find.text('此模式需要绑定工作区'), findsOneWidget);
+      expect(find.text('受控审批'), findsOneWidget);
+    });
+
+    testWidgets('isolates pending changes and ignores an older catalog', (
+      tester,
+    ) async {
+      final saving = Completer<DesktopReply>();
+      final stale = Completer<DesktopReply>();
+      var reads = 0;
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSessions && ++reads == 2) return stale.future;
+        if (cmd is DesktopCommandSelectMode) return saving.future;
+        return command(cmd);
+      });
+      await open(tester, 'a');
+      refresh(tester);
+      await tester.pump();
+      await choose(tester, '自主执行');
+      expect(tester.widget<FlintPopoverMenu>(picker).onSelected, isNull);
+      expect(find.text('受控审批'), findsOneWidget);
+      await open(tester, 'b');
+      saving.complete(const DesktopReplyAccepted());
+      await tester.pumpAndSettle();
+      expect(find.text('受控审批'), findsOneWidget);
+      stale.complete(catalog());
+      await tester.pumpAndSettle();
+      await open(tester, 'a');
+      expect(find.text('自主执行'), findsOneWidget);
+    });
+
+    testWidgets('keeps the confirmed mode on refusal and locks running turns', (
+      tester,
+    ) async {
+      modes['a'] = AgentMode.fullAuto;
+      modes['b'] = AgentMode.ask;
+      var attempts = 0;
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSelectMode) {
+          attempts++;
+          throw const BackendErrorRejected(reason: '请先结束此会话的当前任务或审批');
+        }
+        return command(cmd);
+      });
+      await open(tester, 'a');
+      await choose(tester, '受控审批');
+      expect(find.text('请先结束此会话的当前任务或审批'), findsOneWidget);
+      expect(find.text('自主执行'), findsOneWidget);
+      await open(tester, 'b');
+      expect(find.text('请先结束此会话的当前任务或审批'), findsNothing);
+      expect(find.text('只读问答'), findsOneWidget);
+      expect(tester.widget<FlintPopoverMenu>(picker).onSelected, isNull);
+      await open(tester, 'a');
+      final composer = tester.widget<FlintComposer>(find.byType(FlintComposer));
+      composer.session!.synchronize(
+        const HistoryPage(
+          sessionId: 'a',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '执行中',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+      expect(tester.widget<FlintPopoverMenu>(picker).onSelected, isNull);
+      composer.onSelectApprovalMode!(AgentMode.sandboxAuto);
+      expect(attempts, 1);
+      composer.session!.accept(
+        _evt('a', 1, const PayloadTaskStateChanged(state: TaskState.completed)),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<FlintPopoverMenu>(picker).onSelected, isNotNull);
+    });
+
+    testWidgets('resyncs a lost acknowledgement without resending', (
+      tester,
+    ) async {
+      await _pumpShell(tester, (cmd) async {
+        final reply = await command(cmd);
+        if (cmd is DesktopCommandSelectMode) throw const PipeDisconnected();
+        return reply;
+      });
+      await open(tester, 'a');
+      await choose(tester, '自主执行');
+      expect(find.text('自主执行'), findsOneWidget);
+      expect(find.textContaining('请核对当前引擎和权限'), findsOneWidget);
+      expect(commands.whereType<DesktopCommandSelectMode>(), hasLength(1));
+      expect(commands.whereType<DesktopCommandSend>(), isEmpty);
+    });
+  });
+
   testWidgets(
     'planner survives creation, restart, effort, refresh and resync',
     (tester) async {
@@ -2922,8 +3172,9 @@ void main() {
             command: (cmd) async {
               cmds.add(cmd);
               return switch (cmd) {
-                DesktopCommandSessions() => DesktopReplySessions(
+                DesktopCommandSessions(:final before) => DesktopReplySessions(
                   settings: _sampleSettings(withPlanner: false),
+                  nextBefore: before == null ? 2 : null,
                   workspaces: const [
                     Workspace(
                       workspaceId: 1,
@@ -2933,9 +3184,10 @@ void main() {
                   ],
                   sessions: [
                     ChatSession(
-                      sessionId: 's-1',
+                      sessionId: before == null ? 's-1' : 's-found',
                       workspaceId: 1,
-                      label: '当前会话',
+                      label: before == null ? '当前会话' : '历史命中会话',
+                      mode: before == null ? null : AgentMode.fullAuto,
                       after: WireU64('0'),
                     ),
                   ],
@@ -2980,6 +3232,7 @@ void main() {
       await tester.tap(find.text('历史命中会话'));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('search-palette-input')), findsNothing);
+      expect(find.text('自主执行'), findsOneWidget);
 
       // 2. Standalone image button is removed; Ctrl+V paste attaches PNG and
       //    sending verifies UploadImage + SendWithImages.
@@ -3002,6 +3255,7 @@ void main() {
       final sendWithImages = cmds.whereType<DesktopCommandSendWithImages>();
       expect(sendWithImages, hasLength(1));
       expect(sendWithImages.single.imageIds, hasLength(1));
+      expect(sendWithImages.single.mode, AgentMode.fullAuto);
     },
   );
 
@@ -3255,6 +3509,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('自主执行 · 工作区内自动运行'));
       await tester.pumpAndSettle();
+      expect(cmds.whereType<DesktopCommandSelectMode>(), isEmpty);
 
       await tester.enterText(find.byType(TextField).last, '自动优化物理碰撞');
       await tester.pump();
@@ -3262,6 +3517,12 @@ void main() {
       await tester.pumpAndSettle();
       final sent = cmds.whereType<DesktopCommandSend>().single;
       expect(sent.mode, AgentMode.fullAuto);
+      final saved = cmds.whereType<DesktopCommandSelectMode>().single;
+      expect((saved.sessionId, saved.mode), ('s-new', AgentMode.fullAuto));
+      expect(cmds.indexOf(saved), lessThan(cmds.indexOf(sent)));
+      tester.widget<FlintSidebar>(find.byType(FlintSidebar)).onNewSession();
+      await tester.pumpAndSettle();
+      expect(find.text('受控审批'), findsOneWidget);
 
       // 2. Quick-archive button reveals on hover and archives directly in 1 click.
       final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);

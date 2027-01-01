@@ -342,6 +342,17 @@ class _FlintComposerState extends State<FlintComposer> {
 
     final showWorkspaceStrip =
         widget.onSelectWorkspace != null || widget.selectedWorkspace != null;
+    final approvalLabel = switch (widget.approvalMode) {
+      AgentMode.ask => '只读问答',
+      AgentMode.plan => '计划审批',
+      AgentMode.sandboxAuto => '受控审批',
+      AgentMode.fullAuto => '自主执行',
+    };
+    final canChangeMode =
+        !widget.busy &&
+        !_blocked &&
+        (widget.approvalMode == AgentMode.sandboxAuto ||
+            widget.approvalMode == AgentMode.fullAuto);
 
     return Center(
       child: ConstrainedBox(
@@ -595,36 +606,39 @@ class _FlintComposerState extends State<FlintComposer> {
                                 if (!widget.useCli &&
                                     widget.selectedWorkspace != null &&
                                     widget.onSelectApprovalMode != null)
-                                  FlintPopoverMenu(
-                                    key: const ValueKey('approval-mode-picker'),
-                                    label:
-                                        widget.approvalMode ==
-                                            AgentMode.fullAuto
-                                        ? '自主执行'
-                                        : '受控审批',
-                                    icon:
-                                        widget.approvalMode ==
-                                            AgentMode.fullAuto
-                                        ? FlintGlyph.bolt
-                                        : FlintGlyph.shield,
-                                    options: const [
-                                      '受控审批 · 敏感操作需确认',
-                                      '自主执行 · 工作区内自动运行',
-                                    ],
-                                    index:
-                                        widget.approvalMode ==
-                                            AgentMode.fullAuto
-                                        ? 1
-                                        : 0,
-                                    above: true,
-                                    compact: true,
-                                    onSelected: _blocked
-                                        ? null
-                                        : (i) => widget.onSelectApprovalMode!(
-                                            i == 1
-                                                ? AgentMode.fullAuto
-                                                : AgentMode.sandboxAuto,
-                                          ),
+                                  KeyedSubtree(
+                                    key: ValueKey(
+                                      widget.session?.feed.cursor.sessionId,
+                                    ),
+                                    child: FlintPopoverMenu(
+                                      key: const ValueKey(
+                                        'approval-mode-picker',
+                                      ),
+                                      label: approvalLabel,
+                                      icon:
+                                          widget.approvalMode ==
+                                              AgentMode.fullAuto
+                                          ? FlintGlyph.bolt
+                                          : FlintGlyph.shield,
+                                      options: const [
+                                        '受控审批 · 敏感操作需确认',
+                                        '自主执行 · 工作区内自动运行',
+                                      ],
+                                      index:
+                                          widget.approvalMode ==
+                                              AgentMode.fullAuto
+                                          ? 1
+                                          : 0,
+                                      above: true,
+                                      compact: true,
+                                      onSelected: !canChangeMode
+                                          ? null
+                                          : (i) => widget.onSelectApprovalMode!(
+                                              i == 1
+                                                  ? AgentMode.fullAuto
+                                                  : AgentMode.sandboxAuto,
+                                            ),
+                                    ),
                                   ),
                               ],
                             ),

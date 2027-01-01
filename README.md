@@ -30,7 +30,7 @@
 ## Overview
 
 - **Permissions & Rollback** — Three-tier backend checks (read-only inspection, pre-write snapshots with per-turn `/undo`, and single-use approval for sensitive operations). Git repositories run code edits in isolated worktrees without overwriting uncommitted edits in the main checkout.
-- **Supervised & Full-Auto Modes** — Switch between **Supervised** (confirm sensitive operations) and **Full-Auto** (skip repetitive in-workspace prompts while keeping snapshots, delegation scopes, and workspace-boundary checks active).
+- **Supervised & Full-Auto Modes** — New workspace chats default to **Supervised**. Switch modes in the composer while the chat is idle. Each chat remembers its choice across restarts. **Full-Auto** reduces in-workspace prompts while retaining pre-write snapshots, delegation scopes, and workspace boundaries.
 - **Multi-Protocol BYOK** — Connect your own endpoints and keys for **OpenAI Chat Completions**, **OpenAI Responses**, **Anthropic Messages**, and **Google Gemini**, with reasoning effort controls, image attachments, and decimal usage accounting.
 - **Single-Model & Planner–Executor Mode** — Run a single model directly, or enable per-session Planner + Executor orchestration with separate context meters and handoff logs.
 - **Shared Daemon Across Desktop & CLI** — The Windows desktop app and the cross-platform `flint` CLI attach to the same local daemon, sharing sessions, workspace tools, MCP servers (`stdio` / loopback `SSE`), and approvals.
