@@ -152,6 +152,8 @@ bash scripts/package-unix.sh --version 0.1.0-alpha
 <details>
 <summary><strong>桌面端快捷键</strong></summary>
 
+下表前五项为默认按键，可在「设置 → 常规与快捷键」中修改。保存或恢复默认后立即生效。光标在输入框内时，粘贴等编辑快捷键优先于与其冲突的自定义快捷键。
+
 | 快捷键 | 功能 |
 | --- | --- |
 | `Ctrl + N` | 新建会话 |
