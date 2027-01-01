@@ -181,9 +181,10 @@ jobs:
           Start-Process -FilePath (Join-Path $defaultDir 'Uninstall.exe') -ArgumentList '/S' -Wait
           Wait-UninstallClean $defaultDir
 
-          # 2. Custom directory with space (/D= must be last and unquoted per NSIS rules) + uninstall
+          # 2. Existing empty custom directory with space (/D= must be last and unquoted per NSIS rules) + uninstall
           $customDir = Join-Path $env:LOCALAPPDATA 'Temp\Flint Custom Smoke'
           if (Test-Path -LiteralPath $customDir) { Remove-Item -LiteralPath $customDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $customDir -Force | Out-Null
           $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$customDir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Custom dir silent install failed with exit code $($p.ExitCode)" }
           Assert-Installed $customDir
@@ -201,7 +202,16 @@ jobs:
           if ((Get-Content -LiteralPath $keep -Raw) -ne 'user-file') { throw "Existing user file was modified" }
           if (Test-Path $arp) { throw "Registry should not be written when install is rejected" }
           Remove-Item -LiteralPath $dirtyDir -Recurse -Force
-          Write-Host 'NSIS silent install/uninstall smoke tests (default, custom, non-empty guard) passed.'
+
+          # 4. Non-existent/invalid drive letter must be rejected via GetDriveTypeW
+          $freeLetter = ([char[]]([int][char]'Z'..[int][char]'E') | Where-Object { !(Test-Path "${_}:\") } | Select-Object -First 1)
+          if ($freeLetter) {
+            $badDriveDir = "${freeLetter}:\FlintBadDriveSmoke"
+            $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$badDriveDir" -Wait -PassThru
+            if ($p.ExitCode -eq 0) { throw "Invalid drive install ($badDriveDir) unexpectedly succeeded" }
+            if (Test-Path $arp) { throw "Registry should not be written for invalid drive" }
+          }
+          Write-Host 'NSIS silent install/uninstall smoke tests (default, empty custom, non-empty, invalid drive) passed.'
 
   unix-cross-check:
     name: ${{ matrix.name }} (Rust workspace and Dart protocol)

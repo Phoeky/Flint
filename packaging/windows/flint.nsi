@@ -87,17 +87,25 @@ LangString DIR_PAGE_TEXT ${LANG_ENGLISH} "Choose where to install Flint (per-use
     ${AndIf} $7 == 0
     ${AndIf} $8 != "\.."
     ${AndIf} $9 != "\."
-      StrCpy $R0 1
+      StrCpy $R8 $INSTDIR 3
+      System::Call 'kernel32::GetDriveTypeW(w R8) i.R7'
+      ; Allow DRIVE_REMOVABLE (2), DRIVE_FIXED (3), DRIVE_RAMDISK (6).
+      ; Reject DRIVE_UNKNOWN (0), DRIVE_NO_ROOT_DIR (1), DRIVE_REMOTE (4), DRIVE_CDROM (5).
+      ${If} $R7 == 2
+      ${OrIf} $R7 == 3
+      ${OrIf} $R7 == 6
+        StrCpy $R0 1
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 !macroend
 
-; Sets $R0 = 1 if $INSTDIR exists and contains any entry other than "." or "..".
+; Sets $R0 = 0 if $INSTDIR is empty, 1 if non-empty, or 2 if unreadable.
 Function CheckDirNonEmpty
   StrCpy $R0 0
   ClearErrors
   FindFirst $R1 $R2 "$INSTDIR\*.*"
-  IfErrors done
+  IfErrors unreadable
 loop:
   ${If} $R2 == ""
     Goto close_find
@@ -112,6 +120,9 @@ loop:
   IfErrors close_find loop
 close_find:
   FindClose $R1
+  Goto done
+unreadable:
+  StrCpy $R0 2
 done:
   ClearErrors
 FunctionEnd
@@ -119,7 +130,7 @@ FunctionEnd
 Function ValidateInstallDir
   !insertmacro CheckInstallDirSyntax
   ${If} $R0 == 0
-    MessageBox MB_ICONSTOP "请选择有效的本地磁盘子目录（不可为磁盘根目录、网络路径或包含分号、引号、相对路径段）。" /SD IDOK
+    MessageBox MB_ICONSTOP "请选择有效的本地磁盘子目录（不可为磁盘根目录、网络映射盘、只读光驱或包含分号、引号、相对路径段）。" /SD IDOK
     Abort
   ${EndIf}
   StrCpy $R9 $INSTDIR
@@ -136,8 +147,11 @@ Function ValidateInstallDir
       Abort
     ${EndIf}
     Call CheckDirNonEmpty
-    ${If} $R0 != 0
+    ${If} $R0 == 1
       MessageBox MB_ICONSTOP "所选安装目录非空。请选择空目录或新建子目录，以免影响原有文件。" /SD IDOK
+      Abort
+    ${ElseIf} $R0 != 0
+      MessageBox MB_ICONSTOP "无法读取所选安装目录，请确认访问权限或更换其他目录。" /SD IDOK
       Abort
     ${EndIf}
   ${EndIf}
