@@ -184,6 +184,29 @@ Function .onInit
   ${EndIf}
   SetShellVarContext current
   SetRegView 64
+  ; If the caller explicitly passed /D=<path>, NSIS's startup parser may have
+  ; silently discarded an invalid path (e.g. non-existent drive) and fallen back
+  ; to the default InstallDir. Detect that mismatch and fail explicitly.
+  Push $CMDLINE
+  System::Call 'shlwapi::StrStrIW(w s, w " /D=") p.r0'
+  ${If} $0 != 0
+    System::Call 'kernel32::lstrcpynW(t .r1, p r0, i ${NSIS_MAX_STRLEN})'
+    StrCpy $1 $1 "" 4
+    StrLen $2 $1
+    ${If} $2 > 3
+      StrCpy $3 $1 1 -1
+      ${If} $3 == "\"
+        StrCpy $1 $1 -1
+      ${EndIf}
+    ${EndIf}
+    ${If} $1 != $INSTDIR
+      ${If} ${Silent}
+        SetErrorLevel 2
+      ${EndIf}
+      MessageBox MB_ICONSTOP "所选安装目录无效（驱动器不存在或路径不合法），请重新指定本地磁盘子目录。" /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
   ${If} $INSTDIR == ""
     StrCpy $INSTDIR "${APP_DIR}"
   ${EndIf}
