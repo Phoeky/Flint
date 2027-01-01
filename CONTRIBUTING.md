@@ -58,9 +58,14 @@ flutter test
 3. **Packaging & Distribution**: `.AppImage` / `.deb` / `.dmg` bundles, Winget, Scoop, and Homebrew formulas.
 4. **Pricing & Ecosystem Adapters**: Maintaining `crates/core/src/price_book.rs` and audited MCP / external CLI integrations.
 
-## Pull Request Checklist
+## Pull Request Standards
 
-- Keep changes focused and well-scoped.
-- Ensure all applicable Rust and Flutter checks pass locally.
-- Update public documentation (`README.md`, `docs/`) when behavior changes.
-- Attach screenshots or short recordings for UI changes.
+To keep commit history and code review consistent across contributors:
+
+- **Title (English Conventional Commits)**: `<type>(<scope>): <concise English summary>` (<= 72 characters, no trailing period).
+  - Allowed `type`: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `ci`, `chore`.
+  - Common `scope`: `core`, `daemon`, `storage`, `protocol`, `cli`, `cli-host`, `desktop`, `windows`, `unix`, `ci`, `docs`.
+- **Branch Naming**: `<type>/<kebab-case-topic>` (e.g. `fix/windows-nsis-installer`, `feat/desktop-scroll-anchor`).
+- **Language**: Default to **English** for PR titles, commit messages, and descriptions; concise **bilingual (English + 简体中文)** summaries in the PR body are welcome.
+- **Structure**: Follow `.github/PULL_REQUEST_TEMPLATE.md` (`Summary`, `Scope`, `Impact & Compatibility`, `Verification`, `Checklist`) without omitting verification evidence or security checks.
+- **Focused Scope**: One logical change per PR. Run applicable Rust and Flutter checks locally before pushing, update public documentation (`README.md`, `README.zh-CN.md`, `docs/`) when behavior changes, and attach screenshots or short recordings for UI changes.
