@@ -203,15 +203,18 @@ jobs:
           if (Test-Path $arp) { throw "Registry should not be written when install is rejected" }
           Remove-Item -LiteralPath $dirtyDir -Recurse -Force
 
-          # 4. Non-existent/invalid drive letter must be rejected via GetDriveTypeW
+          # 4. Non-existent/invalid drive letter and drive root must be rejected
           $freeLetter = ([char[]]([int][char]'Z'..[int][char]'E') | Where-Object { !(Test-Path "${_}:\") } | Select-Object -First 1)
           if ($freeLetter) {
             $badDriveDir = "${freeLetter}:\FlintBadDriveSmoke"
             $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$badDriveDir" -Wait -PassThru
-            if ($p.ExitCode -eq 0) { throw "Invalid drive install ($badDriveDir) unexpectedly succeeded" }
+            if ($p.ExitCode -eq 0) { throw "Invalid drive install ($badDriveDir) unexpectedly exited 0 (arp=$(Test-Path $arp), default=$(Test-Path -LiteralPath $defaultDir))" }
             if (Test-Path $arp) { throw "Registry should not be written for invalid drive" }
           }
-          Write-Host 'NSIS silent install/uninstall smoke tests (default, empty custom, non-empty, invalid drive) passed.'
+          $p = Start-Process -FilePath $setup -ArgumentList "/S /D=C:\" -Wait -PassThru
+          if ($p.ExitCode -eq 0) { throw "Drive root install (C:\) unexpectedly exited 0" }
+          if (Test-Path $arp) { throw "Registry should not be written for drive root" }
+          Write-Host 'NSIS silent install/uninstall smoke tests (default, empty custom, non-empty, invalid drive, root) passed.'
 
   unix-cross-check:
     name: ${{ matrix.name }} (Rust workspace and Dart protocol)

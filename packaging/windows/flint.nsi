@@ -130,6 +130,9 @@ FunctionEnd
 Function ValidateInstallDir
   !insertmacro CheckInstallDirSyntax
   ${If} $R0 == 0
+    ${If} ${Silent}
+      SetErrorLevel 2
+    ${EndIf}
     MessageBox MB_ICONSTOP "请选择有效的本地磁盘子目录（不可为磁盘根目录、网络映射盘、只读光驱或包含分号、引号、相对路径段）。" /SD IDOK
     Abort
   ${EndIf}
@@ -138,19 +141,31 @@ Function ValidateInstallDir
   ${If} $4 != -1
     IntOp $5 $4 & 0x400
     ${If} $5 != 0
+      ${If} ${Silent}
+        SetErrorLevel 2
+      ${EndIf}
       MessageBox MB_ICONSTOP "安装目录不能是符号链接或目录联接，请重新选择。" /SD IDOK
       Abort
     ${EndIf}
     IntOp $5 $4 & 0x10
     ${If} $5 == 0
+      ${If} ${Silent}
+        SetErrorLevel 2
+      ${EndIf}
       MessageBox MB_ICONSTOP "所选路径已存在同名文件，请选择空目录或新建子目录。" /SD IDOK
       Abort
     ${EndIf}
     Call CheckDirNonEmpty
     ${If} $R0 == 1
+      ${If} ${Silent}
+        SetErrorLevel 2
+      ${EndIf}
       MessageBox MB_ICONSTOP "所选安装目录非空。请选择空目录或新建子目录，以免影响原有文件。" /SD IDOK
       Abort
     ${ElseIf} $R0 != 0
+      ${If} ${Silent}
+        SetErrorLevel 2
+      ${EndIf}
       MessageBox MB_ICONSTOP "无法读取所选安装目录，请确认访问权限或更换其他目录。" /SD IDOK
       Abort
     ${EndIf}
@@ -176,8 +191,16 @@ Function .onInit
   ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
   ClearErrors
   ${If} $0 != ""
+    ${If} ${Silent}
+      SetErrorLevel 2
+    ${EndIf}
     MessageBox MB_ICONSTOP "请先卸载旧版本后再安装。所有用户数据、对话历史和项目文件均会保留。" /SD IDOK
     Abort
+  ${EndIf}
+  ; In silent mode (/S), validate $INSTDIR before NSIS skips sections on an
+  ; invalid /D= path (which would otherwise exit silently with code 0).
+  ${If} ${Silent}
+    Call ValidateInstallDir
   ${EndIf}
 FunctionEnd
 
