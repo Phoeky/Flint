@@ -325,6 +325,10 @@ pub enum DesktopCommand {
         session_id: String,
         turn_id: String,
     },
+    Redo {
+        session_id: String,
+        turn_id: String,
+    },
     TrimTools {
         session_id: String,
     },
@@ -445,6 +449,8 @@ pub struct FileChange {
     pub path: String,
     pub diff: HistoryArtifact,
     pub undone: bool,
+    #[serde(default)]
+    pub can_redo: Option<bool>,
 }
 
 /// A comparison with the last confirmed native edit, not a Git status or approval.

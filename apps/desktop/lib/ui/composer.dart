@@ -110,7 +110,6 @@ class FlintComposer extends StatefulWidget {
     this.onSelectWorkspace,
     this.onAddWorkspace,
     this.attachedImages = const [],
-    this.onPickImages,
     this.onRemoveImage,
     this.onPasteImage,
     this.attachedQuotes = const [],
@@ -145,7 +144,6 @@ class FlintComposer extends StatefulWidget {
   final ValueChanged<Workspace?>? onSelectWorkspace;
   final VoidCallback? onAddWorkspace;
   final List<PendingImage> attachedImages;
-  final VoidCallback? onPickImages;
   final ValueChanged<String>? onRemoveImage;
 
   /// True consumes the paste, including rejected images. False delegates text
@@ -347,14 +345,14 @@ class _FlintComposerState extends State<FlintComposer> {
 
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 760),
+        constraints: const BoxConstraints(maxWidth: 780),
         child: RepaintBoundary(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(20, 0, 20, 18),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 6,
+              spacing: 7,
               children: [
                 if (showWorkspaceStrip) _buildWorkspaceStrip(p),
                 ValueListenableBuilder<TextEditingValue>(
@@ -416,18 +414,18 @@ class _FlintComposerState extends State<FlintComposer> {
                   key: const ValueKey('composer-card'),
                   decoration: BoxDecoration(
                     color: _focused ? p.elevated : p.surface,
-                    borderRadius: BorderRadius.circular(20),
+                    borderRadius: BorderRadius.circular(18),
                   ),
-                  padding: const EdgeInsets.fromLTRB(18, 14, 14, 11),
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 6,
+                    spacing: 10,
                     children: [
                       FlintAccordion(
                         expanded: widget.attachedQuotes.isNotEmpty,
                         child: Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.only(bottom: 4),
                           child: Wrap(
                             spacing: 6,
                             runSpacing: 6,
@@ -448,7 +446,7 @@ class _FlintComposerState extends State<FlintComposer> {
                         expanded:
                             !widget.useCli && widget.attachedImages.isNotEmpty,
                         child: Padding(
-                          padding: const EdgeInsets.only(bottom: 4),
+                          padding: const EdgeInsets.only(bottom: 2),
                           child: Wrap(
                             spacing: 8,
                             runSpacing: 8,
@@ -469,7 +467,7 @@ class _FlintComposerState extends State<FlintComposer> {
                         canRequestFocus: false,
                         onKeyEvent: _handleKey,
                         child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxHeight: 180),
+                          constraints: const BoxConstraints(maxHeight: 220),
                           child: Actions(
                             actions: {PasteTextIntent: _pasteAction},
                             child: TextField(
@@ -477,18 +475,29 @@ class _FlintComposerState extends State<FlintComposer> {
                               focusNode: widget.focusNode,
                               contextMenuBuilder: _contextMenu,
                               minLines: 1,
-                              maxLines: 7,
-                              style: FlintText.body.copyWith(color: p.fg),
+                              maxLines: 8,
+                              cursorWidth: 1.6,
+                              cursorRadius: const Radius.circular(1),
+                              cursorColor: p.fg,
+                              style: FlintText.body.copyWith(
+                                color: p.fg,
+                                fontSize: 15,
+                                height: 1.55,
+                              ),
                               decoration: InputDecoration(
                                 isDense: true,
                                 border: InputBorder.none,
                                 hintText: '描述任务或提出问题',
                                 hintStyle: FlintText.body.copyWith(
-                                  color: p.muted,
+                                  color: p.muted.withValues(alpha: 0.72),
+                                  fontSize: 15,
+                                  height: 1.55,
                                 ),
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 4,
-                                  vertical: 4,
+                                contentPadding: const EdgeInsets.fromLTRB(
+                                  6,
+                                  4,
+                                  6,
+                                  6,
                                 ),
                               ),
                             ),
@@ -496,27 +505,28 @@ class _FlintComposerState extends State<FlintComposer> {
                         ),
                       ),
                       Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           Expanded(
                             child: Wrap(
-                              spacing: 6,
-                              runSpacing: 6,
+                              spacing: 4,
+                              runSpacing: 4,
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 if (widget.onResync != null && !widget.syncing)
                                   FlintButton(
                                     label: '重新同步引擎',
-                                    height: 32,
-                                    fontSize: 13,
+                                    height: 30,
+                                    fontSize: 12.5,
                                     onPressed: widget.onResync,
                                   )
                                 else if (options.isEmpty)
                                   FlintButton(
                                     label: '配置模型',
                                     icon: FlintGlyph.spark,
-                                    height: 32,
-                                    fontSize: 13,
-                                    iconSize: 14.5,
+                                    height: 30,
+                                    fontSize: 12.5,
+                                    iconSize: 14,
                                     onPressed: widget.onOpenSettings,
                                   )
                                 else
@@ -553,18 +563,23 @@ class _FlintComposerState extends State<FlintComposer> {
                                     waitDuration: const Duration(
                                       milliseconds: 400,
                                     ),
-                                    child: FlintButton(
-                                      key: const ValueKey(
-                                        'orchestrator-executor-badge',
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        maxWidth: 148,
                                       ),
-                                      label:
-                                          '→ ${(currentConfig ?? widget.settings.resolveModel(widget.settings.routing.executor))?.displayName ?? '未选执行模型'}',
-                                      height: 30,
-                                      fontSize: 12,
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 8,
+                                      child: FlintButton(
+                                        key: const ValueKey(
+                                          'orchestrator-executor-badge',
+                                        ),
+                                        label:
+                                            '→ ${(currentConfig ?? widget.settings.resolveModel(widget.settings.routing.executor))?.displayName ?? '未选执行模型'}',
+                                        height: 28,
+                                        fontSize: 11.5,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                        ),
+                                        onPressed: widget.onOpenSettings,
                                       ),
-                                      onPressed: widget.onOpenSettings,
                                     ),
                                   ),
                                 if (widget.selectedModel != null && !_blocked)
@@ -576,25 +591,6 @@ class _FlintComposerState extends State<FlintComposer> {
                                       above: true,
                                       onChanged: widget.onSelectModel,
                                     ),
-                                  ),
-                                if (!widget.useCli &&
-                                    widget.onPickImages != null)
-                                  FlintButton(
-                                    key: const ValueKey('composer-add-image'),
-                                    icon: FlintGlyph.image,
-                                    label: widget.attachedImages.isEmpty
-                                        ? null
-                                        : '${widget.attachedImages.length}/$kMaxVisionImagesPerTurn',
-                                    tooltip: '添加图片附件（最多 4 张，支持 Ctrl+V 粘贴截图）',
-                                    height: 30,
-                                    fontSize: 12.5,
-                                    iconSize: 15,
-                                    onPressed:
-                                        _blocked ||
-                                            widget.attachedImages.length >=
-                                                kMaxVisionImagesPerTurn
-                                        ? null
-                                        : widget.onPickImages,
                                   ),
                                 if (!widget.useCli &&
                                     widget.selectedWorkspace != null &&
@@ -633,7 +629,7 @@ class _FlintComposerState extends State<FlintComposer> {
                               ],
                             ),
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 10),
                           Padding(
                             padding: const EdgeInsets.only(right: 6),
                             child: FlintUsageButton(
@@ -645,6 +641,16 @@ class _FlintComposerState extends State<FlintComposer> {
                               role: widget.orchestrating
                                   ? ModelRole.planner
                                   : ModelRole.executor,
+                              primaryLabel: widget.useCli
+                                  ? '只读 CLI'
+                                  : widget.orchestrating
+                                  ? activePlanner?.displayName
+                                  : (currentConfig?.displayName ??
+                                        widget.settings
+                                            .resolveModel(
+                                              widget.settings.routing.executor,
+                                            )
+                                            ?.displayName),
                               model: widget.orchestrating
                                   ? widget.settings.routing.planner
                                   : widget.selectedModel ??
@@ -702,8 +708,8 @@ class _FlintComposerState extends State<FlintComposer> {
                                 primary: running || canSend,
                                 tonal: !running && !canSend,
                                 circular: true,
-                                height: 36,
-                                iconSize: 16,
+                                height: 32,
+                                iconSize: 15,
                                 onPressed: running
                                     ? widget.onStop
                                     : (canSend ? widget.onSend : null),
@@ -828,6 +834,7 @@ class FlintUsageButton extends StatefulWidget {
     this.useCli = false,
     this.model,
     this.role = ModelRole.executor,
+    this.primaryLabel,
     this.configuredLimit,
     this.secondaryModel,
     this.secondaryRole = ModelRole.executor,
@@ -839,6 +846,7 @@ class FlintUsageButton extends StatefulWidget {
   final bool useCli;
   final ModelRef? model;
   final ModelRole role;
+  final String? primaryLabel;
   final int? configuredLimit;
   final ModelRef? secondaryModel;
   final ModelRole secondaryRole;
@@ -892,11 +900,15 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
             : const ContextMeter());
   }
 
-  Widget _listen(WidgetBuilder builder) {
+  Widget _listenPopover(WidgetBuilder builder) {
     final session = widget.session;
     if (session == null) return builder(context);
+    final live = session.head;
+    final listenable = live == null
+        ? session.meterRevision
+        : Listenable.merge([session.meterRevision, live.metaRevision]);
     return ListenableBuilder(
-      listenable: session.meterRevision,
+      listenable: listenable,
       builder: (context, _) => builder(context),
     );
   }
@@ -964,7 +976,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
       Offset.zero,
     );
     final triggerSize = info.childSize;
-    const desiredW = 300.0;
+    const desiredW = 324.0;
     final width = math.min(desiredW, math.max(0.0, size.width - 24));
     final above = origin.dy - 20;
     final below = size.height - origin.dy - triggerSize.height - 20;
@@ -1021,7 +1033,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
                           child: SingleChildScrollView(
                             primary: false,
                             padding: const EdgeInsets.all(14),
-                            child: _listen(
+                            child: _listenPopover(
                               (context) => _buildPopoverContent(context, p),
                             ),
                           ),
@@ -1080,6 +1092,24 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
       if (meter.used != null && meter.limit == null) '上限未知',
     ].join(' · ');
     final trimNotice = widget.useCli ? null : live?.trimNotice;
+    final ttftLabel = formatDurationMs(live?.ttftMs);
+    final speedLabel = formatTokenSpeed(live?.tokensPerSecond);
+    final durationLabel = formatDurationMs(live?.totalDurationMs);
+    final inOutLabel = summary == null
+        ? '—'
+        : '${compactTokens(summary.inputTokens)} / ${compactTokens(summary.outputTokens)}';
+    final reasoningTokens = summary?.reasoningTokens;
+    final requestCount = summary?.requestCount ?? 0;
+
+    final primaryTitle = widget.useCli
+        ? '只读 CLI'
+        : widget.role == ModelRole.planner
+        ? (widget.primaryLabel != null
+              ? '主力规划 · ${widget.primaryLabel}'
+              : '主力规划')
+        : (widget.primaryLabel != null
+              ? '当前模型 · ${widget.primaryLabel}'
+              : '当前模型');
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1098,19 +1128,36 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
               ),
             ),
             if (status.isNotEmpty)
-              Flexible(
+              Expanded(
                 child: Text(
                   status,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.end,
                   style: FlintText.style(size: 11.5, color: p.muted),
                 ),
               ),
-            const Spacer(),
+          ],
+        ),
+        Row(
+          spacing: 8,
+          children: [
+            Expanded(
+              child: Text(
+                primaryTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FlintText.style(
+                  size: 12.5,
+                  weight: FontWeight.w600,
+                  color: p.fg,
+                ),
+              ),
+            ),
             Text(
               meter.waterline,
               style: FlintText.style(
-                size: 13,
+                size: 12.5,
                 weight: FontWeight.w600,
                 color: p.fg,
                 monospace: true,
@@ -1187,6 +1234,48 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
           ),
           _CompactUsageRow(label: '执行水位', value: sec.exact),
         ],
+        if (!widget.useCli) ...[
+          ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _TelemetryMetricCell(
+                      label: '首字延迟',
+                      value: ttftLabel,
+                    ),
+                  ),
+                  ColoredBox(
+                    color: p.divider,
+                    child: const SizedBox(width: 1, height: 26),
+                  ),
+                  Expanded(
+                    child: _TelemetryMetricCell(
+                      label: '生成速度',
+                      value: speedLabel,
+                    ),
+                  ),
+                  ColoredBox(
+                    color: p.divider,
+                    child: const SizedBox(width: 1, height: 26),
+                  ),
+                  Expanded(
+                    child: _TelemetryMetricCell(
+                      label: '本轮耗时',
+                      value: durationLabel,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
         if (!widget.useCli &&
             meter.used == null &&
             session?.generating.value != null)
@@ -1194,6 +1283,16 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
             '供应商尚未报告上下文用量',
             style: FlintText.style(size: 12, color: p.muted),
           ),
+        ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
+        if (!widget.useCli)
+          _CompactUsageRow(label: '输入 / 输出', value: inOutLabel),
+        if (!widget.useCli && reasoningTokens != null && reasoningTokens > 0)
+          _CompactUsageRow(
+            label: '推理 Token',
+            value: compactTokens(reasoningTokens),
+          ),
+        if (!widget.useCli && requestCount > 1)
+          _CompactUsageRow(label: '本轮请求', value: '$requestCount 次'),
         _CompactUsageRow(label: '缓存命中率', value: hitRate),
         _CompactUsageRow(label: '本轮费用', value: costLabel),
         if (trimNotice != null)
@@ -1222,7 +1321,8 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
       return const SizedBox.shrink();
     }
     final p = FlintPalette.of(context);
-    return _listen((context) {
+    final session = widget.session;
+    Widget buildTrigger(BuildContext context) {
       final meter = _meter;
       final unconfigured =
           !widget.useCli &&
@@ -1324,7 +1424,53 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
           ),
         ),
       );
-    });
+    }
+
+    if (session == null) return buildTrigger(context);
+    return ListenableBuilder(
+      listenable: session.meterRevision,
+      builder: (context, _) => buildTrigger(context),
+    );
+  }
+}
+
+class _TelemetryMetricCell extends StatelessWidget {
+  const _TelemetryMetricCell({required this.label, required this.value});
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        spacing: 2,
+        children: [
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: FlintText.style(size: 10.5, color: p.muted),
+          ),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              value,
+              maxLines: 1,
+              style: FlintText.style(
+                size: 12,
+                weight: FontWeight.w600,
+                color: p.fg,
+                monospace: true,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

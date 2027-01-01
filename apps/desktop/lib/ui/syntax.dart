@@ -152,17 +152,59 @@ const _keywords = <String>{
   'yield',
 };
 
+const _shellCommands = <String>{
+  'bash',
+  'cargo',
+  'cat',
+  'cd',
+  'chmod',
+  'cp',
+  'curl',
+  'dart',
+  'docker',
+  'echo',
+  'export',
+  'flutter',
+  'gh',
+  'git',
+  'go',
+  'grep',
+  'ls',
+  'make',
+  'mkdir',
+  'mv',
+  'node',
+  'npm',
+  'npx',
+  'pip',
+  'pnpm',
+  'pwsh',
+  'pytest',
+  'python',
+  'python3',
+  'rg',
+  'rm',
+  'rustc',
+  'sh',
+  'sudo',
+  'tar',
+  'uv',
+  'yarn',
+};
+
 final _tokenPattern = RegExp(
   // 1: line comment, 2: block comment, 3: string literal, 4: number,
-  // 5: annotation/macro, 6: identifier/type
+  // 5: annotation/macro/shell-var, 6: shell flag, 7: identifier/type
   r'(//[^\n]*|#(?![0-9a-fA-F]{3,8}\b)[^\n]*)|'
   r'(/\*[\s\S]*?\*/)|'
   r'("(?:\\.|[^"\\\n])*"|'
   "'(?:\\\\.|[^'\\\\\\n])*'|"
   r'`(?:\\.|[^`\\])*`)|'
   r'(\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b)|'
-  r'(@[A-Za-z_]\w*|#\[[^\]]+\])|'
+  r'(@[A-Za-z_]\w*|#\[[^\]]+\]|\$\{?[A-Za-z_]\w*\}?)|'
+  r'((?:^|(?<=\s))--?[A-Za-z][A-Za-z0-9_-]*)|'
   r'(\b[A-Za-z_]\w*\b)',
+  multiLine: true,
 );
 
 /// Builds a fast, bounded, syntax-highlighted [TextSpan] for code blocks and
@@ -219,7 +261,14 @@ TextSpan buildHighlightedCodeSpan(
     } else if (m.group(5) != null) {
       color = typeColor;
     } else if (m.group(6) != null) {
-      if (_keywords.contains(text)) {
+      if (lang == 'sh') {
+        color = numberColor;
+      }
+    } else if (m.group(7) != null) {
+      if (lang == 'sh' && _shellCommands.contains(text)) {
+        color = fnColor;
+        weight = FontWeight.w500;
+      } else if (_keywords.contains(text)) {
         color = keywordColor;
         weight = FontWeight.w500;
       } else if (text.isNotEmpty &&

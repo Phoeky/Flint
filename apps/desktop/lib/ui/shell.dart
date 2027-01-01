@@ -36,7 +36,6 @@ class FlintShell extends StatefulWidget {
     this.command,
     this.feedFactory,
     this.pickWorkspace,
-    this.pickImages,
   });
 
   final bool dark;
@@ -44,7 +43,6 @@ class FlintShell extends StatefulWidget {
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final SessionFeed Function(ChatSession)? feedFactory;
   final Future<String?> Function()? pickWorkspace;
-  final Future<List<PendingImage>> Function()? pickImages;
 
   @override
   State<FlintShell> createState() => _FlintShellState();
@@ -2393,7 +2391,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                   ? () => unawaited(_addWorkspace())
                   : null,
               attachedImages: _draftImages[_selectedSessionId] ?? const [],
-              onPickImages: () => unawaited(_pickImages()),
               onRemoveImage: _removeImage,
               onPasteImage: _pasteClipboardImages,
               attachedQuotes: _draftQuotes[_selectedSessionId] ?? const [],
@@ -2635,23 +2632,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       });
     }
     return loaded;
-  }
-
-  Future<void> _pickImages() async {
-    if (_activeCli) return;
-    try {
-      if (widget.pickImages != null) {
-        final items = await widget.pickImages!();
-        _appendDraftImages(items);
-        return;
-      }
-      final paths = await _windowChannel.invokeListMethod<String>('pickImages');
-      if (paths == null || paths.isEmpty || !mounted) return;
-      final items = await _loadImageFiles(paths);
-      _appendDraftImages(items);
-    } on Object {
-      if (mounted) setState(() => _sendError = '选择图片失败');
-    }
   }
 
   String? _clipboardError;

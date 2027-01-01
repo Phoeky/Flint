@@ -1233,6 +1233,7 @@ impl Desktop {
                         path: row.path,
                         diff: crate::history::artifact(row.diff),
                         undone: row.undone,
+                        can_redo: row.can_redo.then_some(true),
                     });
                 }
                 Ok(DesktopReply::Changes {
@@ -1294,6 +1295,58 @@ impl Desktop {
                             flint_storage::HistoryError::Invalid(_),
                         ) => rejected("该轮次没有可安全撤销的变更"),
                         _ => rejected("撤销未完成，请检查文件占用或快照状态后重试"),
+                    })?;
+                Ok(DesktopReply::Accepted {})
+            }
+            DesktopCommand::Redo {
+                session_id,
+                turn_id,
+            } => {
+                let id = self.chat_id(&session_id)?;
+                self.reap()?;
+                let root = self
+                    .workspace_root(id)?
+                    .ok_or_else(|| rejected("会话未绑定工作区"))?;
+                for active in self.active.keys() {
+                    if let Some(other) = self.workspace_root(self.chat_id(active)?)?
+                        && (root.starts_with(&other) || other.starts_with(&root))
+                    {
+                        return Err(rejected("请先结束此工作区内正在运行的任务"));
+                    }
+                }
+                let db = &self.owner.history;
+                let tree = db
+                    .desktop_worktree(&session_id, &turn_id)
+                    .map_err(unavailable)?
+                    .map(|record| {
+                        crate::Worktree::reopen_desktop(
+                            &root,
+                            &self.owner.store,
+                            &session_id,
+                            &turn_id,
+                            &record,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|_| rejected("任务工作树、分支或基准已改变，无法安全恢复"))?;
+                let native = flint_core::NativeTools::open(
+                    tree.as_ref().map_or(root.as_path(), crate::Worktree::root),
+                    History::open(&self.owner.store).map_err(unavailable)?,
+                )
+                .map_err(unavailable)?;
+                if tree.as_ref().is_some_and(|tree| tree.tip() != tree.base()) {
+                    return Err(rejected("该轮变更已提交，请在 Git 中审阅和恢复"));
+                }
+                native
+                    .redo_turn(&session_id, &turn_id)
+                    .map_err(|err| match err {
+                        flint_core::NativeToolError::TargetChanged => {
+                            rejected("文件在撤销后被修改，无法安全恢复")
+                        }
+                        flint_core::NativeToolError::History(
+                            flint_storage::HistoryError::Invalid(_),
+                        ) => rejected("该轮次没有可安全恢复的撤销记录"),
+                        _ => rejected("恢复未完成，请检查文件占用或快照状态后重试"),
                     })?;
                 Ok(DesktopReply::Accepted {})
             }

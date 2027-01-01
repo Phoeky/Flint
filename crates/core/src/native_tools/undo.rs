@@ -1,6 +1,6 @@
 use super::*;
 use flint_protocol::WorktreeFileCheck;
-use flint_storage::{BeforeImage, PendingChange, UndoFile};
+use flint_storage::{BeforeImage, PendingChange, RedoImage, UndoFile};
 
 pub(super) fn stamp(identity: [u8; 32], readonly: bool, bytes: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
@@ -196,6 +196,8 @@ impl NativeTools {
             return Ok(());
         }
         let mut restores = Vec::new();
+        let mut redo_images = Vec::new();
+        let mut touched_paths = Vec::with_capacity(files.len());
         let mut remaining = 64 * 1024 * 1024_usize;
         for file in files {
             let relative = Path::new(&file.path);
@@ -219,6 +221,7 @@ impl NativeTools {
                 .checked_sub(original.content.as_ref().map_or(0, Vec::len))
                 .ok_or(NativeToolError::InvalidInput("undo exceeds memory budget"))?;
             let baseline = self.capture_file(&target)?;
+            touched_paths.push((file.path.clone(), target.clone()));
             // A durable pending marker permits resuming only exact, already-restored images.
             if state == Some(false)
                 && baseline.exists == original.content.is_some()
@@ -245,6 +248,14 @@ impl NativeTools {
             } else {
                 None
             };
+            if state.is_none() {
+                redo_images.push(RedoImage {
+                    path: file.path,
+                    existed: baseline.exists,
+                    read_only: baseline.read_only,
+                    bytes: baseline.bytes,
+                });
+            }
             restores.push(Restore {
                 target,
                 original,
@@ -253,12 +264,88 @@ impl NativeTools {
             });
         }
         if state.is_none() {
+            self.history
+                .save_redo_images(session, number, &redo_images)?;
             self.history.record_undo(session, number, false)?;
         }
         for restore in restores {
             restore.apply()?;
         }
-        self.history.record_undo(session, number, true)?;
+        let mut restored_stamps = Vec::with_capacity(touched_paths.len());
+        for (rel, target) in touched_paths {
+            let _parent = lock_parent(&target)?;
+            restored_stamps.push((rel, self.capture_file(&target)?.stamp()));
+        }
+        self.history
+            .complete_undo(session, number, &restored_stamps)?;
+        Ok(())
+    }
+
+    /// Re-apply a previously undone turn, verifying every target still matches
+    /// its post-undo disk stamp so external edits are never overwritten.
+    pub fn redo_turn(&self, session: &str, turn: &str) -> Result<(), NativeToolError> {
+        let _workspace = self.guard_workspace()?;
+        let (number, files) = self.history.redo_files(session, turn)?;
+        let mut restores = Vec::with_capacity(files.len());
+        let mut touched_paths = Vec::with_capacity(files.len());
+        let mut remaining = 64 * 1024 * 1024_usize;
+        for file in files {
+            let relative = Path::new(&file.path);
+            if relative.as_os_str().is_empty()
+                || !relative
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+            {
+                return Err(NativeToolError::TargetChanged);
+            }
+            let target = self.workspace_root.join(relative);
+            let parents = lock_parent(&target)?;
+            if self.resolve_target(relative, true)? != target {
+                return Err(NativeToolError::TargetChanged);
+            }
+            remaining = remaining
+                .checked_sub(file.content.as_ref().map_or(0, Vec::len))
+                .ok_or(NativeToolError::InvalidInput("redo exceeds memory budget"))?;
+            let baseline = self.capture_file(&target)?;
+            if baseline.stamp() != file.restored_stamp {
+                return Err(NativeToolError::TargetChanged);
+            }
+            let handle = if baseline.exists {
+                let mut handle = if file.content.is_some() {
+                    open_regular(File::options().read(true).write(true), &target)?
+                } else {
+                    #[cfg(windows)]
+                    let handle = crate::path_guard::open_for_delete(&target)?;
+                    #[cfg(not(windows))]
+                    let handle = open_regular(File::options().read(true), &target)?;
+                    handle
+                };
+                verify_edit_handle(&mut handle, &baseline)?;
+                Some(handle)
+            } else {
+                None
+            };
+            touched_paths.push((file.path, target.clone()));
+            restores.push(Restore {
+                target: target.clone(),
+                original: BeforeImage {
+                    path: target.display().to_string(),
+                    content: file.content,
+                    read_only: file.read_only,
+                },
+                _parents: parents,
+                handle,
+            });
+        }
+        for restore in restores {
+            restore.apply()?;
+        }
+        let mut new_stamps = Vec::with_capacity(touched_paths.len());
+        for (rel, target) in touched_paths {
+            let _parent = lock_parent(&target)?;
+            new_stamps.push((rel, self.capture_file(&target)?.stamp()));
+        }
+        self.history.finish_redo(session, number, &new_stamps)?;
         Ok(())
     }
 }

@@ -11,7 +11,7 @@ pub use desktop::CliAdapter;
 pub use images::TurnImage;
 mod summary;
 pub use ask::{AskOutcome, AskState, AskWriter};
-pub use changes::{BeforeImage, ChangeRow, PendingChange, UndoFile};
+pub use changes::{BeforeImage, ChangeRow, PendingChange, RedoFile, RedoImage, UndoFile};
 pub use summary::SummaryBatch;
 mod effects;
 pub use effects::{NativeEffect, UnconfirmedNativeEffect};

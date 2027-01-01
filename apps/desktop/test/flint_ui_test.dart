@@ -2895,6 +2895,22 @@ void main() {
       expect(detectImageMime(Uint8List.fromList(const [1, 2, 3, 4])), isNull);
 
       final cmds = <DesktopCommand>[];
+      const windowChannel = MethodChannel('flint/window');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        windowChannel,
+        (call) async {
+          if (call.method == 'readClipboardImage') {
+            return <String, Object?>{'bytes': tinyPng};
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          windowChannel,
+          null,
+        ),
+      );
       await tester.binding.setSurfaceSize(const Size(1280, 820));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       await tester.pumpWidget(
@@ -2903,14 +2919,6 @@ void main() {
           home: FlintShell(
             dark: false,
             onToggleTheme: () {},
-            pickImages: () async => [
-              PendingImage(
-                id: 'img-test-1',
-                name: 'shot.png',
-                mimeType: 'image/png',
-                bytes: tinyPng,
-              ),
-            ],
             command: (cmd) async {
               cmds.add(cmd);
               return switch (cmd) {
@@ -2973,15 +2981,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('search-palette-input')), findsNothing);
 
-      // 2. Attach PNG image and send -> verifies UploadImage + SendWithImages.
-      await tester.tap(find.byKey(const ValueKey('composer-add-image')));
+      // 2. Standalone image button is removed; Ctrl+V paste attaches PNG and
+      //    sending verifies UploadImage + SendWithImages.
+      expect(find.byKey(const ValueKey('composer-add-image')), findsNothing);
+      final input = find.byType(TextField).last;
+      expect(tester.widget<TextField>(input).maxLines, 8);
+      await tester.tap(input);
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
       await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('img-thumb-img-test-1')),
-        findsOneWidget,
-      );
 
-      await tester.enterText(find.byType(TextField).last, '看下这张图');
+      await tester.enterText(input, '看下这张图');
       await tester.pump();
       await tester.tap(find.byTooltip('发送 (Enter)'));
       await tester.pumpAndSettle();
@@ -2989,8 +3001,7 @@ void main() {
       expect(cmds.whereType<DesktopCommandUploadImage>(), hasLength(1));
       final sendWithImages = cmds.whereType<DesktopCommandSendWithImages>();
       expect(sendWithImages, hasLength(1));
-      expect(sendWithImages.single.imageIds, ['img-test-1']);
-      expect(find.byKey(const ValueKey('img-thumb-img-test-1')), findsNothing);
+      expect(sendWithImages.single.imageIds, hasLength(1));
     },
   );
 
@@ -3948,6 +3959,306 @@ void main() {
       await tester.tap(find.text('已执行 1 项工具'));
       await tester.pumpAndSettle();
       expect(find.text('委派子任务'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Undo/Redo UI sync, external diff delta preview, line numbers, and Markdown code/inline selection polish',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      // 1. External blob preview extracts +100 -52 before expanding.
+      final externalDiff = HistoryArtifact(
+        callId: 'diff-ext',
+        kind: ArtifactKind.diff,
+        body: HistoryBodyExternal(
+          blob: BlobRef(
+            hash: 'a' * 64,
+            bytes: WireU64('5200'),
+            mediaType: 'text/plain',
+            preview: InlineText(
+              '--- a/src/game/bot-pool.ts\n'
+              '+++ b/src/game/bot-pool.ts\n'
+              '@@ -9,52 +9,100 @@\n'
+              '-old line\n'
+              '+new line\n',
+            ),
+          ),
+        ),
+      );
+      final delta = countDiffDelta(externalDiff);
+      expect(delta, isNotNull);
+      expect(delta!.added, 100);
+      expect(delta.removed, 52);
+
+      // 2. FlintDiffView renders old/new line numbers & Markdown code block shows
+      //    line count, line numbers, and translucent inline code fill.
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: ListView(
+              children: const [
+                FlintMarkdown(
+                  text:
+                      '降低 `App.tsx` 复杂度：\n\n'
+                      '```bash\n'
+                      'npm test\n'
+                      'npm run build\n'
+                      '```',
+                ),
+                FlintDiffView(
+                  text:
+                      '--- a/a.ts\n'
+                      '+++ b/a.ts\n'
+                      '@@ -9,2 +9,3 @@\n'
+                      ' const keep = 1;\n'
+                      '-const oldVal = 2;\n'
+                      '+const newVal = 3;\n'
+                      '+const extra = 4;\n',
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Code block header shows language + line count.
+      expect(find.text('bash'), findsOneWidget);
+      expect(find.text('2 行'), findsOneWidget);
+      // Inline code uses translucent background so selection highlight shows through.
+      final richWidgets = tester.widgetList<Text>(find.byType(Text));
+      TextSpan? inlineCodeSpan;
+      for (final t in richWidgets) {
+        final span = t.textSpan;
+        if (span is TextSpan && span.children != null) {
+          for (final child in span.children!) {
+            if (child is TextSpan &&
+                (child.text?.contains('App.tsx') ?? false)) {
+              inlineCodeSpan = child;
+            }
+          }
+        }
+      }
+      expect(inlineCodeSpan, isNotNull);
+      expect(inlineCodeSpan!.style?.backgroundColor?.a, lessThan(0.5));
+      // Diff viewer displays parsed line numbers 9, 10, 11.
+      expect(find.text('9'), findsWidgets);
+      expect(find.text('10'), findsWidgets);
+      expect(find.text('11'), findsOneWidget);
+
+      // 3. End-to-end Undo <-> Redo synchronization between Transcript card and Inspector.
+      var undone = false;
+      var undoCalls = 0;
+      var redoCalls = 0;
+      final ctrl = _makeController(
+        command: (cmd) async {
+          if (cmd is DesktopCommandChanges) {
+            return DesktopReplyChanges(
+              files: [
+                FileChange(
+                  turnId: 'turn-1',
+                  number: 1,
+                  path: 'src/game/bot-pool.ts',
+                  undone: undone,
+                  canRedo: undone ? true : null,
+                  diff: externalDiff,
+                ),
+              ],
+            );
+          }
+          if (cmd is DesktopCommandUndo) {
+            undoCalls++;
+            undone = true;
+            return const DesktopReplyAccepted();
+          }
+          if (cmd is DesktopCommandRedo) {
+            redoCalls++;
+            undone = false;
+            return const DesktopReplyAccepted();
+          }
+          return const DesktopReplyAccepted();
+        },
+      );
+      addTearDown(ctrl.dispose);
+
+      ctrl.synchronize(
+        HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '优化代码',
+              assistantText: '已完成修改。',
+              askState: AskState.answered,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [externalDiff],
+            ),
+          ],
+        ),
+      );
+      ctrl.setCaughtUp(true);
+      await ctrl.refreshLiveChanges();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: Row(
+              children: [
+                Expanded(child: FlintTranscript(session: ctrl)),
+                SizedBox(
+                  width: 360,
+                  child: FlintInspector(
+                    session: ctrl,
+                    tab: 1,
+                    visible: true,
+                    onTabChanged: (_) {},
+                    onClose: () {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // External diff badge +100 -52 appears immediately without expanding.
+      expect(find.text('+100'), findsWidgets);
+      expect(find.text('-52'), findsWidgets);
+      expect(find.text('已更改 1 个文件'), findsOneWidget);
+      expect(find.byKey(const ValueKey('undo-turn-turn-1')), findsOneWidget);
+
+      // Click Undo in inspector -> both inspector & transcript update to undone + redo buttons.
+      await tester.tap(find.byKey(const ValueKey('undo-turn-turn-1')));
+      await tester.pumpAndSettle();
+      expect(undoCalls, 1);
+      expect(find.text('已撤销 1 个文件'), findsOneWidget);
+      expect(find.text('已还原磁盘'), findsOneWidget);
+      expect(find.byKey(const ValueKey('redo-turn-turn-1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('turn-redo-1')), findsOneWidget);
+
+      // Click Redo in transcript bottom card -> both panels revert to active changed state.
+      await tester.tap(find.byKey(const ValueKey('turn-redo-1')));
+      await tester.pumpAndSettle();
+      expect(redoCalls, 1);
+      expect(find.text('已更改 1 个文件'), findsOneWidget);
+      expect(find.byKey(const ValueKey('undo-turn-turn-1')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Usage popover shows TTFT, token speed, turn duration, and token breakdown from real event timestamps',
+    (tester) async {
+      final ctrl = _makeController();
+      addTearDown(ctrl.dispose);
+
+      ctrl.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '测速',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      ctrl.setCaughtUp(true);
+
+      EventDelta timedEvt(int seq, int tsMs, Payload payload) => EventDelta(
+        eventId: 'evt-$seq',
+        sequence: WireU64('$seq'),
+        sessionId: 's-1',
+        taskId: 'task-1',
+        turnId: 'turn-1',
+        timestamp: WireU64('$tsMs'),
+        payload: payload,
+      );
+
+      ctrl.accept(
+        timedEvt(
+          1,
+          1000,
+          const PayloadTaskStateChanged(state: TaskState.running),
+        ),
+      );
+      ctrl.accept(timedEvt(2, 1620, const PayloadThinkingDelta(text: '思考')));
+      ctrl.accept(timedEvt(3, 2120, const PayloadTextDelta(text: '正文')));
+      ctrl.accept(timedEvt(4, 3620, const PayloadTextDelta(text: '结束')));
+      ctrl.accept(
+        timedEvt(
+          5,
+          3620,
+          const PayloadUsageUpdated(
+            usage: Usage(
+              requestId: 'req-1',
+              provider: 'ds',
+              model: 'deepseek-chat',
+              role: ModelRole.executor,
+              confidence: Confidence.reported,
+              inputTokens: 19600,
+              outputTokens: 120,
+              reasoningTokens: 40,
+              cacheReadTokens: 14700,
+              contextUsed: 19600,
+              contextLimit: 1000000,
+            ),
+          ),
+        ),
+      );
+      ctrl.accept(
+        timedEvt(
+          6,
+          3620,
+          const PayloadTaskStateChanged(state: TaskState.completed),
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: Center(
+              child: FlintUsageButton(
+                session: ctrl,
+                model: const ModelRef(
+                  providerId: 'ds',
+                  modelId: 'deepseek-chat',
+                ),
+                primaryLabel: 'deepseek-chat',
+                configuredLimit: 1000000,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('本轮用量与费用'));
+      await tester.pumpAndSettle();
+
+      // TTFT = 1620 - 1000 = 620 ms; gen window = 3620 - 1620 = 2000 ms -> 120 tok / 2s = 60.0 tok/s; total = 2.62 s
+      expect(find.text('当前模型 · deepseek-chat'), findsOneWidget);
+      expect(find.text('首字延迟'), findsOneWidget);
+      expect(find.text('620 ms'), findsOneWidget);
+      expect(find.text('生成速度'), findsOneWidget);
+      expect(find.text('60.0 tok/s'), findsOneWidget);
+      expect(find.text('本轮耗时'), findsOneWidget);
+      expect(find.text('2.62 s'), findsOneWidget);
+      expect(find.text('输入 / 输出'), findsOneWidget);
+      expect(find.text('19.6K / 120'), findsOneWidget);
+      expect(find.text('推理 Token'), findsOneWidget);
+      expect(find.text('40'), findsOneWidget);
     },
   );
 }

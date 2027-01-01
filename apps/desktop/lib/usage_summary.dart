@@ -261,14 +261,48 @@ extension CostLabels on CostSnapshot {
   }
 }
 
+/// Human-readable duration formatter for telemetry cards (ms / s / m s).
+String formatDurationMs(int? ms) {
+  if (ms == null || ms < 0) return '—';
+  if (ms < 1000) return '$ms ms';
+  if (ms < 60000) {
+    final sec = ms / 1000.0;
+    return sec < 10
+        ? '${sec.toStringAsFixed(2)} s'
+        : '${sec.toStringAsFixed(1)} s';
+  }
+  final totalSec = ms ~/ 1000;
+  final m = totalSec ~/ 60;
+  final s = totalSec % 60;
+  return '${m}m ${s}s';
+}
+
+/// Formats output throughput in tokens/sec when both counts and timing exist.
+String formatTokenSpeed(double? tokensPerSecond) {
+  if (tokensPerSecond == null ||
+      !tokensPerSecond.isFinite ||
+      tokensPerSecond <= 0) {
+    return '—';
+  }
+  return tokensPerSecond >= 100
+      ? '${tokensPerSecond.toStringAsFixed(0)} tok/s'
+      : '${tokensPerSecond.toStringAsFixed(1)} tok/s';
+}
+
 /// [requests] contains one cumulative snapshot per request in this turn.
 /// Never infer a session total from the currently paged history.
 class UsageSummary {
-  UsageSummary(Map<String, Usage> requests) {
+  UsageSummary(Map<String, Usage> requests) : requestCount = requests.length {
     for (final usage in requests.values) {
       _input = _add(_input, usage.inputTokens);
       _output = _add(_output, usage.outputTokens);
+      if (usage.reasoningTokens case final r?) {
+        _reasoning = (_reasoning ?? 0) + r;
+      }
       _read = _add(_read, usage.cacheReadTokens);
+      if (usage.cacheWriteTokens case final w?) {
+        _cacheWrite = (_cacheWrite ?? 0) + w;
+      }
       final cost = usage.cost;
       final units = cost?._displayUnits;
       if (cost == null || units == null) {
@@ -280,14 +314,23 @@ class UsageSummary {
     }
   }
 
+  final int requestCount;
   int? _input = 0;
   int? _output = 0;
+  int? _reasoning;
   int? _read = 0;
+  int? _cacheWrite;
   int unknown = 0;
   final _subtotals = <(Confidence, String), BigInt>{};
 
   static int? _add(int? total, int? count) =>
       total == null || count == null ? null : total + count;
+
+  int? get inputTokens => _input;
+  int? get outputTokens => _output;
+  int? get reasoningTokens => _reasoning;
+  int? get cacheReadTokens => _read;
+  int? get cacheWriteTokens => _cacheWrite;
 
   String get hitRate => percentage(_read, _input);
   String get output => '输出 ${_output ?? '未知'} Token';

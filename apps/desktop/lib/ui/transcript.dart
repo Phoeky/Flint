@@ -2402,15 +2402,19 @@ Widget buildFlintCodeBody({
     );
   }
   final rawLines = text.split('\n');
-  final nonEmpty = rawLines.where((l) => l.trim().isNotEmpty).toList();
+  final trimmedEnd = rawLines.length > 1 && rawLines.last.isEmpty
+      ? rawLines.length - 1
+      : rawLines.length;
+  final displayLines = rawLines.sublist(0, trimmedEnd);
+  final nonEmpty = displayLines.where((l) => l.trim().isNotEmpty).toList();
   final numbered =
       nonEmpty.isNotEmpty &&
       nonEmpty.every((l) => _numberedCodeLine.hasMatch(l));
 
+  final nums = <String>[];
+  final codes = <String>[];
   if (numbered) {
-    final nums = <String>[];
-    final codes = <String>[];
-    for (final line in rawLines) {
+    for (final line in displayLines) {
       final m = _numberedCodeLine.firstMatch(line);
       if (m != null) {
         nums.add(m.group(1)!);
@@ -2420,27 +2424,42 @@ Widget buildFlintCodeBody({
         codes.add(line);
       }
     }
-    final codeJoined = codes.join('\n');
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      primary: false,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SelectionContainer.disabled(
-            child: Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: Text(
-                nums.join('\n'),
-                textAlign: TextAlign.right,
-                style: FlintText.code.copyWith(
-                  fontSize: fontSize,
-                  color: p.muted.withValues(alpha: 0.7),
-                ),
-              ),
+  } else {
+    for (var i = 0; i < displayLines.length; i++) {
+      nums.add('${i + 1}');
+      codes.add(displayLines[i]);
+    }
+  }
+  final maxDigits = nums.fold<int>(2, (m, n) => n.length > m ? n.length : m);
+  final gutterWidth = maxDigits * 7.5 + 18.0;
+  final codeJoined = codes.join('\n');
+  return Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      SelectionContainer.disabled(
+        child: Container(
+          width: gutterWidth,
+          padding: const EdgeInsets.only(right: 10),
+          decoration: BoxDecoration(
+            border: Border(right: BorderSide(color: p.divider)),
+          ),
+          child: Text(
+            nums.join('\n'),
+            textAlign: TextAlign.right,
+            style: FlintText.code.copyWith(
+              fontSize: fontSize,
+              height: 1.55,
+              color: p.muted.withValues(alpha: 0.65),
             ),
           ),
-          lang != null
+        ),
+      ),
+      Expanded(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          primary: false,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: lang != null
               ? Text.rich(
                   buildHighlightedCodeSpan(
                     codeJoined,
@@ -2448,6 +2467,7 @@ Widget buildFlintCodeBody({
                     dark: dark,
                     palette: p,
                     fontSize: fontSize,
+                    height: 1.55,
                   ),
                   softWrap: false,
                 )
@@ -2456,33 +2476,13 @@ Widget buildFlintCodeBody({
                   softWrap: false,
                   style: FlintText.code.copyWith(
                     fontSize: fontSize,
+                    height: 1.55,
                     color: p.fg,
                   ),
                 ),
-        ],
+        ),
       ),
-    );
-  }
-
-  return SingleChildScrollView(
-    scrollDirection: Axis.horizontal,
-    primary: false,
-    child: lang != null
-        ? Text.rich(
-            buildHighlightedCodeSpan(
-              text,
-              language: lang,
-              dark: dark,
-              palette: p,
-              fontSize: fontSize,
-            ),
-            softWrap: false,
-          )
-        : Text(
-            text,
-            softWrap: false,
-            style: FlintText.code.copyWith(fontSize: fontSize, color: p.fg),
-          ),
+    ],
   );
 }
 
@@ -2527,6 +2527,7 @@ class _OutputBoxState extends State<_OutputBox> {
         decoration: BoxDecoration(
           color: dark ? p.bg : p.popover,
           borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2537,7 +2538,10 @@ class _OutputBoxState extends State<_OutputBox> {
                     lang != null ||
                     widget.onOpenInInspector != null))
               DecoratedBox(
-                decoration: BoxDecoration(color: p.elevated),
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  border: Border(bottom: BorderSide(color: p.divider)),
+                ),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
@@ -2599,7 +2603,7 @@ class _OutputBoxState extends State<_OutputBox> {
             ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 260),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.symmetric(vertical: 10),
                 child: Align(
                   alignment: Alignment.topLeft,
                   child: buildFlintCodeBody(
@@ -3570,6 +3574,7 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
         decoration: BoxDecoration(
           color: p.surface,
           borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3680,21 +3685,34 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
                 ),
               ),
             ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 0),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: SizedBox(
+                  height: 2,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      ColoredBox(color: p.divider),
+                      FractionallySizedBox(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: progress.clamp(0.0, 1.0),
+                        child: ColoredBox(color: p.fg),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
             FlintAccordion(
               expanded: expanded,
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: 3,
+                  spacing: 4,
                   children: [
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 5),
-                      child: ColoredBox(
-                        color: p.divider,
-                        child: const SizedBox(height: 1),
-                      ),
-                    ),
                     for (final step in steps)
                       _PlanStepRow(
                         key: ValueKey('plan-step-${step.stepId}'),
@@ -3864,38 +3882,41 @@ class _PlanStepRowState extends State<_PlanStepRow> {
         FlintAccordion(
           expanded: widget.expanded,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(26, 2, 6, 6),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: p.bg,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 8,
-                ),
-                child: SelectionArea(
-                  child: DefaultTextStyle(
-                    style: FlintText.style(
-                      size: 12.5,
-                      color: p.muted,
-                      height: 1.5,
+            padding: const EdgeInsets.fromLTRB(22, 4, 4, 6),
+            child: SelectionArea(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 8,
+                children: [
+                  if (parsed.detail case final detail?)
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: p.bg,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: p.divider),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          spacing: 4,
+                          children: [
+                            Text(
+                              '任务说明',
+                              style: FlintText.style(
+                                size: 11,
+                                weight: FontWeight.w600,
+                                color: p.muted,
+                              ),
+                            ),
+                            FlintMarkdown(text: detail, compact: true),
+                          ],
+                        ),
+                      ),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: 6,
-                      children: [
-                        if (parsed.detail case final detail?) Text(detail),
-                        for (final id in calls)
-                          _ExecutionRecord(
-                            activity: widget.activity!,
-                            callId: id,
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
+                  for (final id in calls)
+                    _ExecutionRecord(activity: widget.activity!, callId: id),
+                ],
               ),
             ),
           ),
@@ -3928,26 +3949,64 @@ class _ExecutionRecord extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
     final completion = activity.toolCompletion(callId);
+    final statusLabel = switch (completion?.success) {
+      true => '完成',
+      false => '失败',
+      null => activity.terminal ? '已停止' : '运行中',
+    };
+    final duration = _formatDuration(activity.toolDurationMs(callId));
     final label = [
       '执行模型',
       ?activity.executorModel,
-      switch (completion?.success) {
-        true => '完成',
-        false => '失败',
-        null => activity.terminal ? '已停止' : '运行中',
-      },
-      ?_formatDuration(activity.toolDurationMs(callId)),
+      statusLabel,
+      ?duration,
     ].join(' · ');
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(label, style: TextStyle(color: FlintPalette.of(context).fg)),
-        if (_summary() case final summary?)
-          Text(summary)
-        else if (activity.toolBlob(callId) != null)
-          const Text('完整报告见工作流详情'),
-      ],
+    final summary = _summary();
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: p.bg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: p.divider),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  label,
+                  style: FlintText.style(
+                    size: 11.5,
+                    weight: FontWeight.w500,
+                    color: completion?.success == false ? p.dangerFg : p.fg,
+                    monospace: true,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (summary != null || activity.toolBlob(callId) != null) ...[
+            ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+              child: summary != null
+                  ? FlintMarkdown(text: summary, compact: true)
+                  : Text(
+                      '完整报告见工作流详情',
+                      style: FlintText.style(size: 12, color: p.muted),
+                    ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
@@ -3971,80 +4030,164 @@ class _TurnChangesCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final files = changes.files.values;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SelectionContainer.disabled(
-              child: Padding(
-                padding: const EdgeInsets.only(left: 8, bottom: 4),
-                child: Row(
-                  spacing: 8,
-                  children: [
-                    FlintIcon(FlintGlyph.diff, size: 16, color: p.muted),
-                    Expanded(
-                      child: Text(
-                        '已更改 ${files.length} 个文件',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FlintText.style(
-                          size: 13,
-                          weight: FontWeight.w500,
-                          color: p.fg,
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        session.reviewRevision,
+        session.artifactRevision,
+      ]),
+      builder: (context, _) {
+        final liveFiles = session.liveChangesFor(turn);
+        final firstLive = liveFiles.isNotEmpty ? liveFiles.first : null;
+        final undone = liveFiles.isNotEmpty && liveFiles.every((f) => f.undone);
+        final canRedo = undone && liveFiles.any((f) => f.canRedo == true);
+
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: p.surface,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: p.divider),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SelectionContainer.disabled(
+                  child: Padding(
+                    padding: const EdgeInsets.only(left: 8, bottom: 4),
+                    child: Row(
+                      spacing: 6,
+                      children: [
+                        FlintIcon(FlintGlyph.diff, size: 16, color: p.muted),
+                        Expanded(
+                          child: Row(
+                            spacing: 6,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  undone
+                                      ? '已撤销 ${files.length} 个文件'
+                                      : '已更改 ${files.length} 个文件',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FlintText.style(
+                                    size: 13,
+                                    weight: FontWeight.w500,
+                                    color: undone ? p.muted : p.fg,
+                                  ),
+                                ),
+                              ),
+                              if (undone)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: p.active,
+                                    borderRadius: BorderRadius.circular(5),
+                                  ),
+                                  child: Text(
+                                    '已还原磁盘',
+                                    style: FlintText.style(
+                                      size: 10.5,
+                                      weight: FontWeight.w500,
+                                      color: p.muted,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
                         ),
-                      ),
+                        if (firstLive != null && !undone)
+                          FlintButton(
+                            key: ValueKey('turn-undo-${turn.number}'),
+                            label: '撤销',
+                            tonal: true,
+                            height: 30,
+                            fontSize: 12.5,
+                            onPressed: session.canUndo
+                                ? () => unawaited(
+                                    session.undoTurn(
+                                      firstLive,
+                                      session.changesVersion,
+                                    ),
+                                  )
+                                : null,
+                          )
+                        else if (firstLive != null && canRedo)
+                          FlintButton(
+                            key: ValueKey('turn-redo-${turn.number}'),
+                            label: '恢复更改',
+                            tonal: true,
+                            height: 30,
+                            fontSize: 12.5,
+                            onPressed: session.canUndo
+                                ? () => unawaited(
+                                    session.redoTurn(
+                                      firstLive,
+                                      session.changesVersion,
+                                    ),
+                                  )
+                                : null,
+                          ),
+                        if (onReview != null)
+                          FlintButton(
+                            key: const ValueKey('turn-review-changes'),
+                            icon: FlintGlyph.fileCode,
+                            label: '审查',
+                            tonal: true,
+                            height: 30,
+                            fontSize: 13,
+                            iconSize: 14,
+                            onPressed: onReview,
+                          ),
+                      ],
                     ),
-                    if (onReview != null)
-                      FlintButton(
-                        key: const ValueKey('turn-review-changes'),
-                        icon: FlintGlyph.fileCode,
-                        label: '审查',
-                        tonal: true,
-                        height: 30,
-                        fontSize: 13,
-                        iconSize: 14,
-                        onPressed: onReview,
-                      ),
-                  ],
+                  ),
                 ),
-              ),
+                Opacity(
+                  opacity: undone ? 0.62 : 1.0,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final file in files)
+                        if (file.artifact case final item?)
+                          _HistoryArtifactRow(
+                            key: ValueKey(
+                              'change-${turn.number}-${item.callId}',
+                            ),
+                            session: session,
+                            turn: turn,
+                            item: item,
+                            change: file,
+                            onOpenFilePreview: onOpenFilePreview,
+                          )
+                        else
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 5,
+                            ),
+                            child: Text(
+                              file.path,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 12,
+                                color: undone ? p.muted : p.fg,
+                                monospace: true,
+                              ),
+                            ),
+                          ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            for (final file in files)
-              if (file.artifact case final item?)
-                _HistoryArtifactRow(
-                  key: ValueKey('change-${turn.number}-${item.callId}'),
-                  session: session,
-                  turn: turn,
-                  item: item,
-                  change: file,
-                  onOpenFilePreview: onOpenFilePreview,
-                )
-              else
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 5,
-                  ),
-                  child: Text(
-                    file.path,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: FlintText.style(
-                      size: 12,
-                      color: p.fg,
-                      monospace: true,
-                    ),
-                  ),
-                ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }

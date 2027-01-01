@@ -110,6 +110,9 @@ final class TurnActivity extends ChangeNotifier {
   final _toolCompletedAt = <String, BigInt>{};
   BigInt? _workflowStartedAt;
   BigInt? _workflowCompletedAt;
+  BigInt? _firstOutputAt;
+  BigInt? _firstAnswerAt;
+  BigInt? _lastOutputAt;
   final steps = <String, PayloadPlanUpdated>{};
   final _stepCalls = <String, List<String>>{};
   String? _pendingDelegation;
@@ -204,6 +207,49 @@ final class TurnActivity extends ChangeNotifier {
     return (end - start).toString();
   }
 
+  /// Time to first streamed output token (thinking or answer) in milliseconds.
+  int? get ttftMs {
+    final start = _workflowStartedAt;
+    final first = _firstOutputAt;
+    if (start == null || first == null || first < start) return null;
+    return (first - start).toInt();
+  }
+
+  /// Time to first visible answer token in milliseconds (distinct when reasoning precedes text).
+  int? get firstAnswerMs {
+    final start = _workflowStartedAt;
+    final first = _firstAnswerAt;
+    if (start == null || first == null || first < start) return null;
+    return (first - start).toInt();
+  }
+
+  /// End-to-end elapsed duration for this turn in milliseconds.
+  int? get totalDurationMs {
+    final start = _workflowStartedAt;
+    final end = _workflowCompletedAt ?? _lastOutputAt;
+    if (start == null || end == null || end < start) return null;
+    return (end - start).toInt();
+  }
+
+  /// Active generation window (from first token to last token / completion).
+  int? get generationDurationMs {
+    final first = _firstOutputAt;
+    final last = _lastOutputAt ?? _workflowCompletedAt;
+    if (first != null && last != null && last > first) {
+      return (last - first).toInt();
+    }
+    return totalDurationMs;
+  }
+
+  /// Output throughput (tokens/second) based on reported/estimated output tokens
+  /// over the observed generation window. Returns null when data is insufficient.
+  double? get tokensPerSecond {
+    final out = summary?.outputTokens;
+    final durMs = generationDurationMs;
+    if (out == null || out <= 0 || durMs == null || durMs < 50) return null;
+    return out * 1000.0 / durMs;
+  }
+
   bool get hasMeta =>
       state != null ||
       usage.isNotEmpty ||
@@ -246,6 +292,11 @@ final class TurnActivity extends ChangeNotifier {
     switch (payload) {
       case PayloadTextDelta(:final text):
         if (text.isNotEmpty) {
+          if (timestampMs != null) {
+            _firstOutputAt ??= timestampMs;
+            _firstAnswerAt ??= timestampMs;
+            _lastOutputAt = timestampMs;
+          }
           if (timeline.isEmpty ||
               timeline.last.kind != WorkflowStageKind.text) {
             timeline.add(
@@ -264,6 +315,10 @@ final class TurnActivity extends ChangeNotifier {
       case PayloadThinkingDelta(:final text):
         _thinking.write(text);
         if (text.isNotEmpty) {
+          if (timestampMs != null) {
+            _firstOutputAt ??= timestampMs;
+            _lastOutputAt = timestampMs;
+          }
           if (stages.isEmpty ||
               stages.last.kind != WorkflowStageKind.thinking ||
               !stages.last.sameActor(_activeRole, _activeModel)) {
@@ -1754,7 +1809,8 @@ final class SessionController extends ChangeNotifier {
         calls.clear();
       } else if (file.number != last.number ||
           file.turnId != last.turnId ||
-          file.undone != last.undone) {
+          file.undone != last.undone ||
+          (file.canRedo ?? false) != (last.canRedo ?? false)) {
         throw invalid;
       }
       if (!paths.add(file.path) ||
@@ -1849,6 +1905,46 @@ final class SessionController extends ChangeNotifier {
     _undoNotice = notice;
     _changesVersion++;
     reviewRevision.value++;
+    unawaited(refreshLiveChanges());
+  }
+
+  Future<void> redoTurn(FileChange file, int version) async {
+    if (!canUndo ||
+        !file.undone ||
+        file.canRedo != true ||
+        version != _changesVersion) {
+      return;
+    }
+    _undoing = true;
+    reviewRevision.value++;
+    String notice;
+    try {
+      final reply = await command!(
+        DesktopCommandRedo(
+          sessionId: feed.cursor.sessionId,
+          turnId: file.turnId,
+        ),
+      );
+      if (reply is! DesktopReplyAccepted) throw const FormatException();
+      notice = '已恢复第 ${file.number} 轮的更改';
+    } on BackendErrorRejected catch (error) {
+      notice = error.reason;
+    } on Object catch (error) {
+      if (error is! BackendError &&
+          error is! PipeDisconnected &&
+          error is! FormatException &&
+          error is! StateError) {
+        rethrow;
+      }
+      notice = '未收到恢复确认，请核对变更。不会自动重发。';
+    } finally {
+      _undoing = false;
+    }
+    if (_closed) return;
+    _undoNotice = notice;
+    _changesVersion++;
+    reviewRevision.value++;
+    unawaited(refreshLiveChanges());
   }
 }
 
