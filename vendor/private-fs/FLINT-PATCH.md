@@ -2,8 +2,8 @@
 
 Source: crates.io `private-fs` **0.2.2**, SHA-256
 `2890d179cb80bd183779e56f5ce691a38756fde919cb1021b4f4b2072bef90fb`.
-The crate sources, manifest, benches, license files and documentation are preserved.
-Local changes are confined to `src/windows/{mod,nt,bindings}.rs`.
+Source changes are confined to `src/windows/{mod,nt,bindings}.rs`.
+`benches/README.md` also documents standalone lockfile setup in this checkout.
 
 On Windows 10 (19045), opening `\??\C:\` with `OBJ_DONT_REPARSE` can fail
 with `STATUS_REPARSE_POINT_ENCOUNTERED` even on a plain local NTFS disk.

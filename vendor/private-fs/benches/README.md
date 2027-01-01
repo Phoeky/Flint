@@ -1,6 +1,15 @@
 # Native filesystem benchmarks
 
-Run `cargo bench --locked --bench filesystem -- --sample-count 30 --sample-size 1`.
+From the Flint repository root, change to `vendor/private-fs`. This crate is
+excluded from the workspace, so it needs its own `Cargo.lock`. Generate it once
+on a fresh checkout, then reuse it for subsequent `--locked` runs:
+
+```sh
+cd vendor/private-fs
+cargo generate-lockfile
+cargo bench --locked --bench filesystem -- --sample-count 30 --sample-size 1
+```
+
 On Linux repeat with `--features force-walk` before `--`. Both runs exercise the
 real capability implementation, including all metadata/security checks. Fixture
 setup/teardown is outside timing; operations include closing the returned handle. Windows
