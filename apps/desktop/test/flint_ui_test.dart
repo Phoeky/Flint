@@ -2479,6 +2479,22 @@ void main() {
       expect(detectImageMime(Uint8List.fromList(const [1, 2, 3, 4])), isNull);
 
       final cmds = <DesktopCommand>[];
+      const windowChannel = MethodChannel('flint/window');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        windowChannel,
+        (call) async {
+          if (call.method == 'readClipboardImage') {
+            return <String, Object?>{'bytes': tinyPng};
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          windowChannel,
+          null,
+        ),
+      );
       await tester.binding.setSurfaceSize(const Size(1280, 820));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       await tester.pumpWidget(
@@ -2487,14 +2503,6 @@ void main() {
           home: FlintShell(
             dark: false,
             onToggleTheme: () {},
-            pickImages: () async => [
-              PendingImage(
-                id: 'img-test-1',
-                name: 'shot.png',
-                mimeType: 'image/png',
-                bytes: tinyPng,
-              ),
-            ],
             command: (cmd) async {
               cmds.add(cmd);
               return switch (cmd) {
@@ -2557,15 +2565,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('search-palette-input')), findsNothing);
 
-      // 2. Attach PNG image and send -> verifies UploadImage + SendWithImages.
-      await tester.tap(find.byKey(const ValueKey('composer-add-image')));
+      // 2. Standalone image button is removed; Ctrl+V paste attaches PNG and
+      //    sending verifies UploadImage + SendWithImages.
+      expect(find.byKey(const ValueKey('composer-add-image')), findsNothing);
+      final input = find.byType(TextField).last;
+      expect(tester.widget<TextField>(input).maxLines, 8);
+      await tester.tap(input);
+      await tester.pump();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
       await tester.pumpAndSettle();
-      expect(
-        find.byKey(const ValueKey('img-thumb-img-test-1')),
-        findsOneWidget,
-      );
 
-      await tester.enterText(find.byType(TextField).last, '看下这张图');
+      await tester.enterText(input, '看下这张图');
       await tester.pump();
       await tester.tap(find.byTooltip('发送 (Enter)'));
       await tester.pumpAndSettle();
@@ -2573,8 +2585,7 @@ void main() {
       expect(cmds.whereType<DesktopCommandUploadImage>(), hasLength(1));
       final sendWithImages = cmds.whereType<DesktopCommandSendWithImages>();
       expect(sendWithImages, hasLength(1));
-      expect(sendWithImages.single.imageIds, ['img-test-1']);
-      expect(find.byKey(const ValueKey('img-thumb-img-test-1')), findsNothing);
+      expect(sendWithImages.single.imageIds, hasLength(1));
     },
   );
 
@@ -3721,6 +3732,117 @@ void main() {
       expect(redoCalls, 1);
       expect(find.text('已更改 1 个文件'), findsOneWidget);
       expect(find.byKey(const ValueKey('undo-turn-turn-1')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Usage popover shows TTFT, token speed, turn duration, and token breakdown from real event timestamps',
+    (tester) async {
+      final ctrl = _makeController();
+      addTearDown(ctrl.dispose);
+
+      ctrl.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '测速',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      ctrl.setCaughtUp(true);
+
+      EventDelta timedEvt(int seq, int tsMs, Payload payload) => EventDelta(
+        eventId: 'evt-$seq',
+        sequence: WireU64('$seq'),
+        sessionId: 's-1',
+        taskId: 'task-1',
+        turnId: 'turn-1',
+        timestamp: WireU64('$tsMs'),
+        payload: payload,
+      );
+
+      ctrl.accept(
+        timedEvt(
+          1,
+          1000,
+          const PayloadTaskStateChanged(state: TaskState.running),
+        ),
+      );
+      ctrl.accept(timedEvt(2, 1620, const PayloadThinkingDelta(text: '思考')));
+      ctrl.accept(timedEvt(3, 2120, const PayloadTextDelta(text: '正文')));
+      ctrl.accept(timedEvt(4, 3620, const PayloadTextDelta(text: '结束')));
+      ctrl.accept(
+        timedEvt(
+          5,
+          3620,
+          const PayloadUsageUpdated(
+            usage: Usage(
+              requestId: 'req-1',
+              provider: 'ds',
+              model: 'deepseek-chat',
+              role: ModelRole.executor,
+              confidence: Confidence.reported,
+              inputTokens: 19600,
+              outputTokens: 120,
+              reasoningTokens: 40,
+              cacheReadTokens: 14700,
+              contextUsed: 19600,
+              contextLimit: 1000000,
+            ),
+          ),
+        ),
+      );
+      ctrl.accept(
+        timedEvt(
+          6,
+          3620,
+          const PayloadTaskStateChanged(state: TaskState.completed),
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: Center(
+              child: FlintUsageButton(
+                session: ctrl,
+                model: const ModelRef(
+                  providerId: 'ds',
+                  modelId: 'deepseek-chat',
+                ),
+                primaryLabel: 'deepseek-chat',
+                configuredLimit: 1000000,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('本轮用量与费用'));
+      await tester.pumpAndSettle();
+
+      // TTFT = 1620 - 1000 = 620 ms; gen window = 3620 - 1620 = 2000 ms -> 120 tok / 2s = 60.0 tok/s; total = 2.62 s
+      expect(find.text('当前模型 · deepseek-chat'), findsOneWidget);
+      expect(find.text('首字延迟'), findsOneWidget);
+      expect(find.text('620 ms'), findsOneWidget);
+      expect(find.text('生成速度'), findsOneWidget);
+      expect(find.text('60.0 tok/s'), findsOneWidget);
+      expect(find.text('本轮耗时'), findsOneWidget);
+      expect(find.text('2.62 s'), findsOneWidget);
+      expect(find.text('输入 / 输出'), findsOneWidget);
+      expect(find.text('19.6K / 120'), findsOneWidget);
+      expect(find.text('推理 Token'), findsOneWidget);
+      expect(find.text('40'), findsOneWidget);
     },
   );
 }
