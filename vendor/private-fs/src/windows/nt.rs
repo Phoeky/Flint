@@ -17,6 +17,66 @@ use std::{
     ptr,
 };
 
+// On Windows 10 OBJ_DONT_REPARSE can reject the Object Manager's drive
+// letter link before reaching the filesystem. Only retry the root, and only
+// with a direct local volume name. Never resolve a caller's path components.
+pub(super) fn open_drive_root(drive: u8) -> Result<OwnedHandle> {
+    let anchor = format!(r"\??\{}:\", drive as char);
+    match open_directory(None, OsStr::new(&anchor), FILE_OPEN, None) {
+        Err(Error::PathRedirect) => (),
+        result => return result,
+    }
+
+    let letter = [u16::from(drive), u16::from(b':'), 0];
+    let mut targets = [0u16; 512];
+    // SAFETY: letter is NUL-terminated and capacity is in writable UTF-16 units.
+    let count =
+        unsafe { QueryDosDeviceW(letter.as_ptr(), targets.as_mut_ptr(), targets.len() as u32) }
+            as usize;
+    if count == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // QueryDosDeviceW lists the current mapping first, followed by old ones.
+    let end = targets[..count]
+        .iter()
+        .position(|&unit| unit == 0)
+        .ok_or(Error::PathRedirect)?;
+    let target = String::from_utf16(&targets[..end]).map_err(|_| Error::PathRedirect)?;
+    let root = local_volume_root(&target)?;
+    open_directory(None, OsStr::new(&root), FILE_OPEN, None)
+}
+
+fn local_volume_root(target: &str) -> Result<String> {
+    let number = target
+        .strip_prefix(r"\Device\HarddiskVolume")
+        .ok_or(Error::PathRedirect)?;
+    if number.is_empty() || !number.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(Error::PathRedirect);
+    }
+    Ok(format!(r"{target}\"))
+}
+
+#[cfg(test)]
+#[test]
+fn drive_fallback_accepts_only_bare_local_volumes() {
+    assert_eq!(
+        local_volume_root(r"\Device\HarddiskVolume12").unwrap(),
+        r"\Device\HarddiskVolume12\"
+    );
+    for target in [
+        r"\Device\HarddiskVolume",
+        r"\Device\HarddiskVolume1\folder",
+        r"\Device\HarddiskVolume1\..",
+        r"\??\C:\folder",
+        r"\Device\Mup\server\share",
+    ] {
+        assert!(matches!(
+            local_volume_root(target),
+            Err(Error::PathRedirect)
+        ));
+    }
+}
+
 pub(super) fn open_directory(
     parent: Option<&OwnedHandle>,
     name: &OsStr,
