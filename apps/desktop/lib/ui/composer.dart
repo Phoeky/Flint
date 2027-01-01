@@ -726,7 +726,10 @@ class _FlintComposerState extends State<FlintComposer> {
   Widget _buildWorkspaceStrip(FlintPalette p) {
     final ws = widget.selectedWorkspace;
     final canSwitch = widget.onSelectWorkspace != null;
-    final labels = ['仅对话（无工作区）', for (final w in widget.workspaces) w.name];
+    final labels = [
+      '仅对话（无工作区）',
+      for (final w in widget.workspaces) w.displayName,
+    ];
     final currentIdx = ws == null
         ? 0
         : widget.workspaces.indexWhere((w) => w.workspaceId == ws.workspaceId) +
@@ -738,37 +741,48 @@ class _FlintComposerState extends State<FlintComposer> {
         spacing: 8,
         children: [
           if (canSwitch)
-            FlintPopoverMenu(
-              label: ws?.name ?? '仅对话',
-              icon: FlintGlyph.folder,
-              options: labels,
-              index: currentIdx,
-              above: true,
-              compact: true,
-              footer: widget.onAddWorkspace == null
-                  ? null
-                  : (
-                      label: '添加本地项目…',
-                      icon: FlintGlyph.plus,
-                      action: widget.onAddWorkspace!,
-                    ),
-              onSelected: (i) {
-                if (_blocked) return;
-                if (i == 0) {
-                  widget.onSelectWorkspace!(null);
-                } else if (i - 1 < widget.workspaces.length) {
-                  widget.onSelectWorkspace!(widget.workspaces[i - 1]);
-                }
-              },
+            Flexible(
+              child: FlintPopoverMenu(
+                label: ws?.displayName ?? '仅对话',
+                icon: FlintGlyph.folder,
+                options: labels,
+                index: currentIdx,
+                above: true,
+                compact: true,
+                footer: widget.onAddWorkspace == null
+                    ? null
+                    : (
+                        label: '添加本地项目…',
+                        icon: FlintGlyph.plus,
+                        action: widget.onAddWorkspace!,
+                      ),
+                onSelected: (i) {
+                  if (_blocked) return;
+                  if (i == 0) {
+                    widget.onSelectWorkspace!(null);
+                  } else if (i - 1 < widget.workspaces.length) {
+                    widget.onSelectWorkspace!(widget.workspaces[i - 1]);
+                  }
+                },
+              ),
             )
           else if (ws != null)
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: 5,
-              children: [
-                FlintIcon(FlintGlyph.folder, size: 13, color: p.muted),
-                Text(ws.name, style: FlintText.style(size: 12, color: p.muted)),
-              ],
+            Flexible(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  FlintIcon(FlintGlyph.folder, size: 13, color: p.muted),
+                  Flexible(
+                    child: Text(
+                      ws.displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(size: 12, color: p.muted),
+                    ),
+                  ),
+                ],
+              ),
             ),
           if (widget.branch case final b? when b.isNotEmpty)
             Row(

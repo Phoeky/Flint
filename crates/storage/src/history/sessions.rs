@@ -33,6 +33,9 @@ fn title(prompt: &str) -> String {
 }
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
+    if !tx.column_exists(None, "desktop_workspaces", "alias")? {
+        tx.execute_batch("ALTER TABLE desktop_workspaces ADD COLUMN alias TEXT")?;
+    }
     if !tx.column_exists(None, "desktop_sessions", "title")? {
         tx.execute_batch(
             "ALTER TABLE desktop_sessions ADD COLUMN title TEXT NOT NULL DEFAULT '新对话';
@@ -113,6 +116,19 @@ fn changed(count: usize) -> Result<()> {
 mod tests;
 
 impl History {
+    pub fn rename_workspace(&self, id: u32, alias: Option<&str>) -> Result<()> {
+        if alias.is_some_and(|value| {
+            value.chars().any(char::is_control) || value.trim().chars().count() > 64
+        }) {
+            return Err(HistoryError::Invalid("invalid workspace alias"));
+        }
+        let alias = alias.map(str::trim).filter(|value| !value.is_empty());
+        changed(self.db.execute(
+            "UPDATE desktop_workspaces SET alias=?2 WHERE id=?1",
+            params![id, alias],
+        )?)
+    }
+
     pub fn rename_session(&self, id: u32, label: &str) -> Result<()> {
         if label.trim().is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
             return Err(HistoryError::Invalid("invalid session title"));

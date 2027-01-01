@@ -413,6 +413,8 @@ final class SessionController extends ChangeNotifier {
   // The inspector follows the head, independently of transcript layout and
   // token deltas. Both approval surfaces share this one dispatch latch.
   final reviewRevision = ValueNotifier<int>(0);
+  // The newest row may be outside the transcript's virtualized viewport.
+  final streamRevision = ValueNotifier<int>(0);
   final meterRevision = ValueNotifier<int>(0);
   // Keep the reservation and measurement separate. A delayed history page
   // can supply a missing count without replacing the current turn's window.
@@ -1235,6 +1237,13 @@ final class SessionController extends ChangeNotifier {
     );
     final payload = event.payload;
     if (identical(current, head)) {
+      if (payload is PayloadTextDelta && payload.text.isNotEmpty ||
+          payload is PayloadThinkingDelta && payload.text.isNotEmpty ||
+          payload is PayloadToolStarted ||
+          payload is PayloadToolCompleted ||
+          payload is PayloadPlanUpdated) {
+        streamRevision.value++;
+      }
       if (!current._started) {
         // Returning to Running after an approval is still the same turn.
         current._started = true;
@@ -1451,6 +1460,7 @@ final class SessionController extends ChangeNotifier {
   void dispose() {
     _closed = true;
     reviewRevision.dispose();
+    streamRevision.dispose();
     meterRevision.dispose();
     artifactRevision.dispose();
     generating.dispose();

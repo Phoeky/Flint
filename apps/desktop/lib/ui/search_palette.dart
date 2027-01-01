@@ -257,18 +257,22 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                               ),
                             ),
                             if (widget.activeWorkspace case final ws?)
-                              FlintButton(
-                                label: _scopeCurrentWorkspace ? ws.name : '全部',
-                                tooltip: _scopeCurrentWorkspace
-                                    ? '当前仅搜索 ${ws.name}，点击切换为全部'
-                                    : '当前搜索全部工作区，点击限定到 ${ws.name}',
-                                selected: _scopeCurrentWorkspace,
-                                height: 30,
-                                fontSize: 12.5,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
+                              Flexible(
+                                child: FlintButton(
+                                  label: _scopeCurrentWorkspace
+                                      ? ws.displayName
+                                      : '全部',
+                                  tooltip: _scopeCurrentWorkspace
+                                      ? '当前仅搜索 ${ws.displayName}，点击切换为全部'
+                                      : '当前搜索全部工作区，点击限定到 ${ws.displayName}',
+                                  selected: _scopeCurrentWorkspace,
+                                  height: 30,
+                                  fontSize: 12.5,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                  ),
+                                  onPressed: _toggleScope,
                                 ),
-                                onPressed: _toggleScope,
                               ),
                             FlintButton(
                               icon: FlintGlyph.close,

@@ -2,6 +2,49 @@ use super::*;
 use crate::{Artifact, ArtifactKind, SnapshotFile, SnapshotRecord, StoredText};
 
 #[test]
+fn workspace_alias_migrates_reopens_and_preserves_directory_identity() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = History::open(temp.path())?;
+    db.db.execute_batch(
+        "CREATE TABLE desktop_workspaces (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE) STRICT;
+         INSERT INTO desktop_workspaces VALUES (7, 'original', 'project/original')",
+    )?;
+    let old = History::read_only(temp.path())?;
+    assert_eq!(old.workspaces()?[0].alias, None);
+    assert_eq!(
+        old.workspace(7)?.expect("legacy workspace").name,
+        "original"
+    );
+    drop(old);
+    db.init_desktop()?;
+    assert_eq!(db.workspace(7)?.expect("migrated workspace").alias, None);
+    let label = "🌿".repeat(64);
+    db.rename_workspace(7, Some(&format!(" {label} ")))?;
+    assert!(db.rename_workspace(8, Some("other")).is_err());
+    for invalid in ["one\ntwo", "a\0", &"中".repeat(65)] {
+        assert!(db.rename_workspace(7, Some(invalid)).is_err());
+    }
+    drop(db);
+
+    let db = History::open(temp.path())?;
+    db.init_desktop()?;
+    db.init_desktop()?;
+    let project = db.add_workspace("original", "project/original")?;
+    assert_eq!(project.workspace_id, 7);
+    assert_eq!(project.name, "original");
+    assert_eq!(project.root_path, "project/original");
+    assert_eq!(project.alias.as_deref(), Some(label.as_str()));
+    assert_eq!(db.workspaces()?[0].alias, project.alias);
+    for clear in [None, Some(""), Some("  ")] {
+        db.rename_workspace(7, Some("一"))?;
+        db.rename_workspace(7, clear)?;
+        assert_eq!(db.workspace(7)?.expect("cleared workspace").alias, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn migration_first_prompt_manual_lock_and_archive_pagination() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut db = History::open(temp.path())?;

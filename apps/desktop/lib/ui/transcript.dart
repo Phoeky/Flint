@@ -131,20 +131,30 @@ class FlintTranscript extends StatefulWidget {
   State<FlintTranscript> createState() => _FlintTranscriptState();
 }
 
+enum _JumpState { hidden, visible, unread }
+
 class _FlintTranscriptState extends State<FlintTranscript> {
+  static const _jumpThreshold = 120.0;
   final _scroll = ScrollController();
+  final _jump = ValueNotifier(_JumpState.hidden);
   bool _follow = true;
+  bool _returning = false;
   String _selectedText = '';
-  bool _showJump = false;
-  int _lastTurnCount = 0;
+  int? _lastHead;
 
   @override
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
-    widget.session.addListener(_onSession);
-    _lastTurnCount = widget.session.length;
-    WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom(false));
+    _watchSession();
+  }
+
+  void _watchSession() {
+    final session = widget.session;
+    _lastHead = session.length == 0 ? null : session[0].number;
+    session.addListener(_onSession);
+    session.streamRevision.addListener(_onStream);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _followBottom());
   }
 
   @override
@@ -152,31 +162,32 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.session != widget.session) {
       oldWidget.session.removeListener(_onSession);
-      widget.session.addListener(_onSession);
+      oldWidget.session.streamRevision.removeListener(_onStream);
       _follow = true;
-      _showJump = false;
-      _lastTurnCount = widget.session.length;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom(false));
+      _returning = false;
+      _jump.value = _JumpState.hidden;
+      _watchSession();
     }
   }
 
   @override
   void dispose() {
     widget.session.removeListener(_onSession);
+    widget.session.streamRevision.removeListener(_onStream);
+    _jump.dispose();
     _scroll.removeListener(_onScroll);
     _scroll.dispose();
     super.dispose();
   }
 
   void _onScroll() {
-    if (!_scroll.hasClients) return;
+    if (!_scroll.hasClients || _returning) return;
     final pos = _scroll.position;
-    final distFromBottom = pos.maxScrollExtent - pos.pixels;
-    final nearBottom = distFromBottom <= 72;
-    _follow = nearBottom;
-    final shouldShowJump = distFromBottom > 160;
-    if (shouldShowJump != _showJump && mounted) {
-      setState(() => _showJump = shouldShowJump);
+    _follow = pos.extentAfter <= _jumpThreshold;
+    if (_follow) {
+      _jump.value = _JumpState.hidden;
+    } else if (_jump.value == _JumpState.hidden) {
+      _jump.value = _JumpState.visible;
     }
     if (pos.pixels <= 140 && widget.session.status == SessionStatus.online) {
       unawaited(widget.session.older());
@@ -184,27 +195,47 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   }
 
   void _onSession() {
-    final nextCount = widget.session.length;
-    final grew = nextCount != _lastTurnCount;
-    _lastTurnCount = nextCount;
-    if (grew && _follow) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom(true));
+    final session = widget.session;
+    final next = session.length == 0 ? null : session[0].number;
+    if (next != null && next != _lastHead) {
+      if (_follow) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _follow) unawaited(_returnToBottom());
+        });
+      } else {
+        _onStream();
+      }
     }
+    _lastHead = next;
   }
 
-  void _jumpToBottom(bool animate) {
-    if (!mounted || !_scroll.hasClients) return;
-    final target = _scroll.position.maxScrollExtent;
-    if (target <= 0) return;
-    if (!animate || MediaQuery.disableAnimationsOf(context)) {
-      _scroll.jumpTo(target);
-    } else {
-      _scroll.animateTo(
-        target,
+  void _onStream() {
+    if (!_follow) _jump.value = _JumpState.unread;
+  }
+
+  void _followBottom() {
+    if (!mounted || !_follow || _returning || !_scroll.hasClients) return;
+    final pos = _scroll.position;
+    if (pos.extentAfter > 0) _scroll.jumpTo(pos.maxScrollExtent);
+  }
+
+  Future<void> _returnToBottom() async {
+    if (_returning || !_scroll.hasClients) return;
+    final session = widget.session;
+    _follow = true;
+    _jump.value = _JumpState.hidden;
+    if (!MediaQuery.disableAnimationsOf(context)) {
+      _returning = true;
+      await _scroll.animateTo(
+        _scroll.position.maxScrollExtent,
         duration: FlintMotion.normal,
         curve: FlintMotion.easeOut,
       );
+      if (!mounted || widget.session != session || !_returning) return;
+      _returning = false;
     }
+    // A virtualized list can revise its estimated extent during the animation.
+    _followBottom();
   }
 
   @override
@@ -297,73 +328,93 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 808),
                   child: RepaintBoundary(
-                    child: ListView.builder(
-                      controller: _scroll,
-                      padding: EdgeInsets.fromLTRB(
-                        24,
-                        16,
-                        24,
-                        widget.bottomPadding,
-                      ),
-                      scrollCacheExtent: const ScrollCacheExtent.pixels(320),
-                      itemCount: count + (session.pageFailed ? 1 : 0),
-                      itemBuilder: (context, index) {
-                        if (session.pageFailed && index == 0) {
-                          return Padding(
-                            padding: const EdgeInsets.only(bottom: 16),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              spacing: 10,
-                              children: [
-                                Text(
-                                  '历史记录加载失败',
-                                  style: FlintText.style(
-                                    size: 13,
-                                    color: p.muted,
-                                  ),
-                                ),
-                                FlintButton(
-                                  label: '重试',
-                                  tonal: true,
-                                  height: 30,
-                                  fontSize: 12,
-                                  onPressed: () => unawaited(session.older()),
-                                ),
-                              ],
-                            ),
-                          );
+                    child: NotificationListener<ScrollMetricsNotification>(
+                      onNotification: (notification) {
+                        if (notification.depth == 0) {
+                          if (_follow) {
+                            _followBottom();
+                          } else if (notification.metrics.extentAfter <=
+                              _jumpThreshold) {
+                            _onScroll();
+                          }
                         }
-                        final offset = session.pageFailed ? index - 1 : index;
-                        // SessionController stores newest turn at index 0.
-                        final turn = session[count - 1 - offset];
-                        final isHead = offset == count - 1;
-                        return RepaintBoundary(
-                          child: Padding(
-                            padding: const EdgeInsets.only(bottom: 24),
-                            child: _TurnSection(
-                              key: ValueKey(
-                                '${turn.number}:${turn.turnId ?? ''}',
-                              ),
-                              session: session,
-                              turn: turn,
-                              isHead: isHead,
-                              onOpenInspector: widget.onOpenInspector,
-                              onOpenChanges: widget.onOpenChanges,
-                              onOpenFilePreview: widget.onOpenFilePreview,
-                              onRetry: isHead && widget.onRetry != null
-                                  ? () => widget.onRetry!(turn.userText)
-                                  : null,
-                              onStreamGrow: () {
-                                if (_follow) {
-                                  WidgetsBinding.instance.addPostFrameCallback(
-                                    (_) => _jumpToBottom(false),
-                                  );
-                                }
-                              },
-                            ),
-                          ),
-                        );
+                        return false;
                       },
+                      child: NotificationListener<UserScrollNotification>(
+                        onNotification: (notification) {
+                          if (notification.depth == 0 && _returning) {
+                            _returning = false;
+                            _onScroll();
+                          }
+                          return false;
+                        },
+                        child: ListView.builder(
+                          controller: _scroll,
+                          padding: EdgeInsets.fromLTRB(
+                            24,
+                            16,
+                            24,
+                            widget.bottomPadding,
+                          ),
+                          scrollCacheExtent: const ScrollCacheExtent.pixels(
+                            320,
+                          ),
+                          itemCount: count + (session.pageFailed ? 1 : 0),
+                          itemBuilder: (context, index) {
+                            if (session.pageFailed && index == 0) {
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 16),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  spacing: 10,
+                                  children: [
+                                    Text(
+                                      '历史记录加载失败',
+                                      style: FlintText.style(
+                                        size: 13,
+                                        color: p.muted,
+                                      ),
+                                    ),
+                                    FlintButton(
+                                      label: '重试',
+                                      tonal: true,
+                                      height: 30,
+                                      fontSize: 12,
+                                      onPressed: () =>
+                                          unawaited(session.older()),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }
+                            final offset = session.pageFailed
+                                ? index - 1
+                                : index;
+                            // SessionController stores newest turn at index 0.
+                            final turn = session[count - 1 - offset];
+                            final isHead = offset == count - 1;
+                            return RepaintBoundary(
+                              child: Padding(
+                                padding: const EdgeInsets.only(bottom: 24),
+                                child: _TurnSection(
+                                  key: ValueKey(
+                                    '${turn.number}:${turn.turnId ?? ''}',
+                                  ),
+                                  session: session,
+                                  turn: turn,
+                                  isHead: isHead,
+                                  onOpenInspector: widget.onOpenInspector,
+                                  onOpenChanges: widget.onOpenChanges,
+                                  onOpenFilePreview: widget.onOpenFilePreview,
+                                  onRetry: isHead && widget.onRetry != null
+                                      ? () => widget.onRetry!(turn.userText)
+                                      : null,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -372,25 +423,21 @@ class _FlintTranscriptState extends State<FlintTranscript> {
             Positioned(
               right: 28,
               bottom: math.max(20.0, widget.bottomPadding - 12),
-              child: FlintPresence(
-                visible: _showJump,
-                slideY: 8.0,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: p.popover,
-                    shape: BoxShape.circle,
-                  ),
-                  child: FlintButton(
-                    icon: FlintGlyph.arrowDown,
-                    tooltip: '回到底部',
-                    circular: true,
-                    tonal: true,
-                    height: 36,
-                    iconSize: 16,
-                    onPressed: () {
-                      _follow = true;
-                      _jumpToBottom(true);
-                    },
+              child: ValueListenableBuilder(
+                valueListenable: _jump,
+                builder: (context, state, _) => IgnorePointer(
+                  ignoring: state == _JumpState.hidden,
+                  child: AnimatedSwitcher(
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : FlintMotion.fast,
+                    switchInCurve: FlintMotion.easeOut,
+                    child: state == _JumpState.hidden
+                        ? null
+                        : _JumpButton(
+                            unread: state == _JumpState.unread,
+                            onPressed: _returnToBottom,
+                          ),
                   ),
                 ),
               ),
@@ -398,6 +445,66 @@ class _FlintTranscriptState extends State<FlintTranscript> {
           ],
         );
       },
+    );
+  }
+}
+
+class _JumpButton extends StatelessWidget {
+  const _JumpButton({required this.unread, required this.onPressed});
+
+  final bool unread;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(color: p.muted.withValues(alpha: 0.35)),
+      ),
+      child: Stack(
+        children: [
+          FlintButton(
+            icon: FlintGlyph.arrowDown,
+            tooltip: '回到底部',
+            circular: true,
+            tonal: true,
+            height: 36,
+            iconSize: 16,
+            onPressed: onPressed,
+          ),
+          if (unread)
+            Positioned(
+              right: 6,
+              top: 6,
+              child: IgnorePointer(
+                child: TweenAnimationBuilder<double>(
+                  tween: Tween(begin: 0, end: 1),
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 800),
+                  builder: (context, t, child) => Opacity(
+                    opacity: 1 - 0.65 * math.sin(math.pi * t),
+                    child: child,
+                  ),
+                  child: Semantics(
+                    label: '有新消息',
+                    child: Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: p.fg,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -412,7 +519,6 @@ class _TurnSection extends StatelessWidget {
     this.onOpenChanges,
     this.onOpenFilePreview,
     this.onRetry,
-    this.onStreamGrow,
   });
 
   final SessionController session;
@@ -422,7 +528,6 @@ class _TurnSection extends StatelessWidget {
   final VoidCallback? onOpenChanges;
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
   final VoidCallback? onRetry;
-  final VoidCallback? onStreamGrow;
 
   @override
   Widget build(BuildContext context) {
@@ -442,7 +547,6 @@ class _TurnSection extends StatelessWidget {
             onOpenChanges: onOpenChanges,
             onOpenFilePreview: onOpenFilePreview,
             onRetry: onRetry,
-            onStreamGrow: onStreamGrow,
           )
         else
           _HistoryTurnBody(
@@ -626,7 +730,6 @@ class _LiveTurnBody extends StatefulWidget {
     this.onOpenChanges,
     this.onOpenFilePreview,
     this.onRetry,
-    this.onStreamGrow,
   });
 
   final SessionController session;
@@ -637,7 +740,6 @@ class _LiveTurnBody extends StatefulWidget {
   final VoidCallback? onOpenChanges;
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
   final VoidCallback? onRetry;
-  final VoidCallback? onStreamGrow;
 
   @override
   State<_LiveTurnBody> createState() => _LiveTurnBodyState();
@@ -662,7 +764,6 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
       widget.session.reviewRevision,
       widget.session.artifactRevision,
     ]);
-    _merged.addListener(_notifyGrow);
   }
 
   @override
@@ -672,7 +773,6 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
       _changes = null;
     }
     if (oldWidget.live != widget.live || oldWidget.session != widget.session) {
-      _merged.removeListener(_notifyGrow);
       _lastApproval = null;
       _lastWorktree = null;
       _lastError = null;
@@ -683,18 +783,7 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
         widget.session.reviewRevision,
         widget.session.artifactRevision,
       ]);
-      _merged.addListener(_notifyGrow);
     }
-  }
-
-  void _notifyGrow() {
-    if (widget.isHead) widget.onStreamGrow?.call();
-  }
-
-  @override
-  void dispose() {
-    _merged.removeListener(_notifyGrow);
-    super.dispose();
   }
 
   @override

@@ -199,6 +199,299 @@ Future<SessionController> _pumpWorkflow(
 }
 
 void main() {
+  for (final brightness in Brightness.values) {
+    testWidgets(
+      'Transcript anchor follows new output after one click ($brightness)',
+      (tester) async {
+        final controller = _makeController();
+        addTearDown(controller.dispose);
+        controller.synchronize(
+          HistoryPage(
+            sessionId: 's-1',
+            turns: [
+              const HistoryTurn(
+                number: 30,
+                userText: '最新提问',
+                assistantText: '',
+                askState: AskState.streaming,
+                taskId: 'task-1',
+                turnId: 'turn-1',
+                artifacts: [],
+              ),
+              for (var i = 29; i > 0; i--)
+                HistoryTurn(
+                  number: i,
+                  userText: '问题 $i',
+                  assistantText: '回答 $i',
+                  artifacts: const [],
+                ),
+            ],
+          ),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildFlintTheme(brightness),
+            home: Scaffold(
+              body: FlintTranscript(session: controller, bottomPadding: 0),
+            ),
+          ),
+        );
+        Future<void> advance() async {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 240));
+          await tester.pump();
+        }
+
+        await advance();
+        final position = tester
+            .widget<ListView>(find.byType(ListView).first)
+            .controller!
+            .position;
+        final jump = find.byTooltip('回到底部');
+        expect(position.extentAfter, 0);
+        expect(jump, findsNothing);
+        position.jumpTo(position.maxScrollExtent - 120);
+        await advance();
+        expect(jump, findsNothing);
+        position.jumpTo(position.maxScrollExtent - 121);
+        await advance();
+        expect(jump, findsOneWidget);
+        final ring = tester
+            .widgetList<DecoratedBox>(
+              find.ancestor(of: jump, matching: find.byType(DecoratedBox)),
+            )
+            .map((box) => box.decoration)
+            .whereType<BoxDecoration>()
+            .singleWhere(
+              (box) => box.shape == BoxShape.circle && box.border != null,
+            );
+        expect(ring.border!.top.width, 1);
+        final color = ring.border!.top.color;
+        expect(color.r, color.g);
+        expect(color.g, color.b);
+        expect(ring.boxShadow, isNull);
+        position.jumpTo(200);
+        await advance();
+        expect(find.text('最新提问'), findsNothing);
+        expect(find.bySemanticsLabel('有新消息'), findsNothing);
+        controller.accept(_evt('s-1', 1, const PayloadTextDelta(text: '更新')));
+        await advance();
+        expect(position.pixels, 200);
+        expect(find.bySemanticsLabel('有新消息'), findsOneWidget);
+        await tester.tap(jump);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        expect(position.pixels, greaterThan(200));
+        expect(position.extentAfter, greaterThan(0));
+        controller.accept(_evt('s-1', 2, PayloadTextDelta(text: '输出\n' * 24)));
+        await advance();
+        await advance();
+        expect(position.extentAfter, 0);
+        expect(jump, findsNothing);
+        expect(find.bySemanticsLabel('有新消息'), findsNothing);
+        final previous = position.maxScrollExtent;
+        controller.accept(_evt('s-1', 3, PayloadTextDelta(text: '追加\n' * 24)));
+        await advance();
+        expect(position.maxScrollExtent, greaterThan(previous));
+        expect(position.extentAfter, 0);
+
+        position.jumpTo(200);
+        await advance();
+        await tester.tap(jump);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.drag(find.byType(ListView).first, const Offset(0, 180));
+        await advance();
+        expect(position.extentAfter, greaterThan(120));
+        expect(jump, findsOneWidget);
+      },
+    );
+  }
+
+  testWidgets(
+    'Transcript anchor stays above a multiline draft and accepts the first click',
+    (tester) async {
+      await _pumpShell(
+        tester,
+        (cmd) async => cmd is DesktopCommandSessions
+            ? _cliSessions()
+            : const DesktopReplyAccepted(),
+      );
+      await tester.tap(find.text('项目问答'));
+      await tester.pumpAndSettle();
+      final composer = tester.widget<FlintComposer>(find.byType(FlintComposer));
+      composer.session!.synchronize(
+        HistoryPage(
+          sessionId: 'a',
+          turns: [
+            for (var i = 20; i > 0; i--)
+              HistoryTurn(
+                number: i,
+                userText: '提问 $i',
+                assistantText: '回复 $i',
+                artifacts: const [],
+              ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      final list = find.descendant(
+        of: find.byType(FlintTranscript),
+        matching: find.byType(ListView),
+      );
+      final position = tester.widget<ListView>(list.first).controller!.position;
+      position.jumpTo(0);
+      await tester.pumpAndSettle();
+      final jump = find.byTooltip('回到底部');
+      final start = tester.getTopLeft(jump).dy;
+      composer.controller.text = '一行草稿\n' * 7;
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(jump).dy, lessThan(start));
+      expect(
+        tester.getBottomLeft(jump).dy,
+        lessThan(tester.getTopLeft(find.byType(FlintComposer)).dy),
+      );
+      await tester.tap(jump);
+      await tester.pumpAndSettle();
+      expect(position.extentAfter, 0);
+      expect(jump, findsNothing);
+      expect(composer.controller.text, '一行草稿\n' * 7);
+    },
+  );
+
+  testWidgets(
+    'Workspace alias validates, displays and clears from the context menu',
+    (tester) async {
+      final requests = <DesktopCommandRenameWorkspace>[];
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSessions) return _cliSessions();
+        if (cmd is DesktopCommandRenameWorkspace) requests.add(cmd);
+        return const DesktopReplyAccepted();
+      });
+      final sidebar = find.byType(FlintSidebar);
+      Future<void> menu(String title) async {
+        await tester.tap(
+          find.descendant(of: sidebar, matching: find.text(title)),
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await menu('测试项目');
+      await tester.tap(find.text('设置工作区别名'));
+      await tester.pumpAndSettle();
+      final field = find.byKey(const ValueKey('workspace-alias'));
+      final save = find.widgetWithText(FlintButton, '保存');
+      await tester.enterText(field, '中' * 65);
+      await tester.pump();
+      expect(tester.widget<FlintButton>(save).onPressed, isNull);
+      expect(requests, isEmpty);
+      final label = '🌿' * 64;
+      await tester.enterText(field, ' $label ');
+      await tester.pump();
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(requests.single.workspaceId, 1);
+      expect(requests.single.alias, label);
+      expect(find.text('在 $label 中开始工作'), findsOneWidget);
+      final project = tester.widget<FlintSidebar>(sidebar).workspaces.single;
+      expect(project.name, '测试项目');
+      expect(project.rootPath, _cliSessions().workspaces!.single.rootPath);
+      expect(project.cli, isNotNull);
+      await menu(label);
+      await tester.tap(find.text('清空别名'));
+      await tester.pumpAndSettle();
+      expect(requests, hasLength(2));
+      expect(requests.last.alias, isNull);
+      expect(find.text('在 测试项目 中开始工作'), findsOneWidget);
+      expect(find.text(label), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Alt arrows follow visible sidebar order, search and archive expansion',
+    (tester) async {
+      ChatSession session(String id, int? workspace) => ChatSession(
+        sessionId: id,
+        workspaceId: workspace,
+        label: '对话 $id',
+        after: WireU64('0'),
+        archived: id == 'old',
+      );
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSessions) {
+          return DesktopReplySessions(
+            settings: _sampleSettings(),
+            workspaces: const [
+              Workspace(workspaceId: 1, name: 'Alpha', rootPath: 'alpha'),
+              Workspace(workspaceId: 2, name: 'Beta', rootPath: 'beta'),
+            ],
+            sessions: cmd.archived == true
+                ? [session('old', null)]
+                : [
+                    session('free', null),
+                    session('b', 2),
+                    session('a1', 1),
+                    session('a2', 1),
+                  ],
+          );
+        }
+        return const DesktopReplyAccepted();
+      });
+      final sidebar = find.byType(FlintSidebar);
+      Future<void> arrow(LogicalKeyboardKey key, String expected) async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+        await tester.sendKeyEvent(key);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<FlintSidebar>(sidebar).selectedSessionId,
+          expected,
+        );
+      }
+
+      const down = LogicalKeyboardKey.arrowDown;
+      const up = LogicalKeyboardKey.arrowUp;
+      await arrow(down, 'a1');
+      await arrow(up, 'a1');
+      final composer = tester.widget<FlintComposer>(find.byType(FlintComposer));
+      composer.focusNode.requestFocus();
+      composer.controller.value = const TextEditingValue(
+        text: 'cao',
+        composing: TextRange(start: 0, end: 3),
+      );
+      await tester.pump();
+      await arrow(down, 'a1');
+      composer.controller.text = '草稿';
+      await arrow(down, 'a2');
+      expect(composer.controller.text, isEmpty);
+      await arrow(up, 'a1');
+      expect(composer.controller.text, '草稿');
+      await arrow(down, 'a2');
+      await tester.tap(
+        find.descendant(of: sidebar, matching: find.text('Beta')),
+      );
+      await tester.pumpAndSettle();
+      await arrow(down, 'free');
+      await arrow(down, 'free');
+      await tester.tap(find.text('已归档'));
+      await tester.pumpAndSettle();
+      await arrow(down, 'old');
+      await arrow(up, 'free');
+      final search = find.descendant(
+        of: sidebar,
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(search, '对话 b');
+      await tester.pumpAndSettle();
+      await arrow(up, 'b');
+      await arrow(down, 'b');
+      await tester.enterText(search, '无匹配');
+      await tester.pumpAndSettle();
+      await arrow(down, 'b');
+    },
+  );
+
   testWidgets('Workflow keeps the streaming thought collapsible at the end', (
     tester,
   ) async {

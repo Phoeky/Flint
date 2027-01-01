@@ -1747,8 +1747,13 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Widget _buildMcpSection(FlintPalette p) {
-    final wsNames = {for (final w in widget.workspaces) w.workspaceId: w.name};
-    final scopeLabels = ['全局（所有项目）', for (final w in widget.workspaces) w.name];
+    final wsNames = {
+      for (final w in widget.workspaces) w.workspaceId: w.displayName,
+    };
+    final scopeLabels = [
+      '全局（所有项目）',
+      for (final w in widget.workspaces) w.displayName,
+    ];
     final scopeIdx = _mcpWorkspaceId == null
         ? 0
         : widget.workspaces.indexWhere(

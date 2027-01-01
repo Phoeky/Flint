@@ -41,6 +41,7 @@ class FlintSidebar extends StatefulWidget {
     this.onToggleArchived,
     this.onLoadMoreArchived,
     this.onRenameSession,
+    this.onRenameWorkspace,
     this.onPinSession,
     this.onArchiveSession,
     this.onExportSession,
@@ -74,6 +75,8 @@ class FlintSidebar extends StatefulWidget {
   final VoidCallback? onLoadMoreArchived;
   final Future<void> Function(ChatSession session, String title)?
   onRenameSession;
+  final Future<void> Function(Workspace workspace, String? alias)?
+  onRenameWorkspace;
   final void Function(ChatSession session, bool pinned)? onPinSession;
   final void Function(ChatSession session, bool archived)? onArchiveSession;
   final void Function(ChatSession session, ExportFormat format)?
@@ -84,10 +87,10 @@ class FlintSidebar extends StatefulWidget {
   final VoidCallback onToggleTheme;
 
   @override
-  State<FlintSidebar> createState() => _FlintSidebarState();
+  FlintSidebarState createState() => FlintSidebarState();
 }
 
-class _FlintSidebarState extends State<FlintSidebar>
+class FlintSidebarState extends State<FlintSidebar>
     with TickerProviderStateMixin {
   final Set<int?> _collapsed = {};
   final _listKey = GlobalKey();
@@ -110,12 +113,31 @@ class _FlintSidebarState extends State<FlintSidebar>
   Future<void> _confirmRemoveWorkspace(Workspace target) async {
     final ok = await showFlintConfirmDialog(
       context: context,
-      title: '解绑工作区「${target.name}」？',
+      title: '解绑工作区「${target.displayName}」？',
       message: '仅从 Flint 侧边栏移除工作区与会话关联，磁盘上的项目目录和源码不会被删除。',
       confirmLabel: '确认解绑',
     );
     if (ok && mounted) {
       widget.onRequestRemoveWorkspace?.call(target);
+    }
+  }
+
+  Future<void> _editAlias(Workspace workspace) async {
+    if (!mounted) return;
+    final result = await showGeneralDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '取消',
+      barrierColor: Colors.black.withValues(alpha: 0.3),
+      transitionDuration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : FlintMotion.fast,
+      pageBuilder: (_, _, _) => _WorkspaceAliasDialog(workspace: workspace),
+    );
+    if (!mounted || result == null) return;
+    final alias = result.isEmpty ? null : result;
+    if (alias != workspace.alias) {
+      await widget.onRenameWorkspace?.call(workspace, alias);
     }
   }
 
@@ -225,6 +247,75 @@ class _FlintSidebarState extends State<FlintSidebar>
     widget.onRenameSession?.call(session, next);
   }
 
+  // Use the same group order and search expansion as the rendered list.
+  ({
+    Map<int?, List<ChatSession>> groups,
+    List<ChatSession> archived,
+    String query,
+  })
+  get _catalog {
+    final query = widget.searchController.text.trim().toLowerCase();
+    bool matches(ChatSession s) =>
+        query.isEmpty || s.label.toLowerCase().contains(query);
+    final groups = <int?, List<ChatSession>>{
+      for (final w in widget.workspaces) w.workspaceId: [],
+      null: [],
+    };
+    for (final session in widget.sessions.where(matches)) {
+      groups.putIfAbsent(session.workspaceId, () => []).add(session);
+    }
+    groups.removeWhere(
+      (id, rows) => rows.isEmpty && (id == null || query.isNotEmpty),
+    );
+    return (
+      groups: groups,
+      archived: widget.archivedSessions.where(matches).toList(),
+      query: query,
+    );
+  }
+
+  bool _expanded(int? id, String query) =>
+      query.isNotEmpty || !_collapsed.contains(id);
+
+  bool selectAdjacent({required bool forward}) {
+    if (_renamingId != null) return false;
+    final catalog = _catalog;
+    final visible = [
+      for (final group in catalog.groups.entries)
+        if (_expanded(group.key, catalog.query)) ...group.value,
+      if (widget.onToggleArchived != null &&
+          widget.archivedExpanded &&
+          !widget.loadingArchived)
+        ...catalog.archived,
+    ];
+    if (visible.isEmpty) return false;
+    final current = visible.indexWhere(
+      (s) => s.sessionId == widget.selectedSessionId,
+    );
+    final next = current < 0
+        ? (forward ? 0 : visible.length - 1)
+        : current + (forward ? 1 : -1);
+    if (next < 0 || next >= visible.length) return true;
+    final target = visible[next];
+    widget.onSelectSession(target);
+    final tile = _tileKeys[target.sessionId]?.currentContext;
+    if (tile != null) {
+      unawaited(
+        Scrollable.ensureVisible(
+          tile,
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : FlintMotion.fast,
+          curve: FlintMotion.easeOut,
+          alignmentPolicy: forward
+              ? ScrollPositionAlignmentPolicy.keepVisibleAtEnd
+              : ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+        ),
+      );
+    }
+    return true;
+  }
+
   bool _isSelectedSessionVisible() {
     final id = widget.selectedSessionId;
     if (id == null) return false;
@@ -234,10 +325,7 @@ class _FlintSidebarState extends State<FlintSidebar>
       if (query.isNotEmpty && !s.label.toLowerCase().contains(query)) {
         return false;
       }
-      if (query.isEmpty && _collapsed.contains(s.workspaceId)) {
-        return false;
-      }
-      return true;
+      return _expanded(s.workspaceId, query);
     }
     if (widget.archivedExpanded) {
       for (final s in widget.archivedSessions) {
@@ -462,20 +550,7 @@ class _FlintSidebarState extends State<FlintSidebar>
           Expanded(
             child: ValueListenableBuilder<TextEditingValue>(
               valueListenable: widget.searchController,
-              builder: (context, value, _) {
-                final query = value.text.trim().toLowerCase();
-                final filtered = [
-                  for (final s in widget.sessions)
-                    if (query.isEmpty || s.label.toLowerCase().contains(query))
-                      s,
-                ];
-                final filteredArchived = [
-                  for (final s in widget.archivedSessions)
-                    if (query.isEmpty || s.label.toLowerCase().contains(query))
-                      s,
-                ];
-                return _buildGroups(p, filtered, filteredArchived, query);
-              },
+              builder: (context, value, _) => _buildGroups(p),
             ),
           ),
           Padding(
@@ -511,31 +586,12 @@ class _FlintSidebarState extends State<FlintSidebar>
     );
   }
 
-  Widget _buildGroups(
-    FlintPalette p,
-    List<ChatSession> filtered,
-    List<ChatSession> filteredArchived,
-    String query,
-  ) {
-    final byWs = <int?, List<ChatSession>>{};
-    for (final s in filtered) {
-      byWs.putIfAbsent(s.workspaceId, () => []).add(s);
-    }
-
+  Widget _buildGroups(FlintPalette p) {
+    final (:groups, :archived, :query) = _catalog;
     final wsMap = {for (final w in widget.workspaces) w.workspaceId: w};
-    final orderedKeys = <int?>[];
-    for (final w in widget.workspaces) {
-      orderedKeys.add(w.workspaceId);
-    }
-    if (byWs.containsKey(null)) {
-      orderedKeys.add(null);
-    }
-    for (final k in byWs.keys) {
-      if (!orderedKeys.contains(k)) orderedKeys.add(k);
-    }
 
     final showArchivedSection = widget.onToggleArchived != null;
-    if (orderedKeys.isEmpty && filtered.isEmpty && !showArchivedSection) {
+    if (groups.isEmpty && !showArchivedSection) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -594,7 +650,7 @@ class _FlintSidebarState extends State<FlintSidebar>
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (orderedKeys.isEmpty && filtered.isEmpty)
+              if (groups.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
@@ -606,40 +662,44 @@ class _FlintSidebarState extends State<FlintSidebar>
                     style: FlintText.style(size: 13, color: p.muted),
                   ),
                 ),
-              for (final wsId in orderedKeys)
-                if (byWs[wsId] != null || (wsId != null && query.isEmpty))
-                  _WorkspaceGroup(
-                    key: ValueKey('ws-group-${wsId ?? 'free'}'),
-                    title: wsId == null
-                        ? '自由对话'
-                        : (wsMap[wsId]?.name ?? '工作区 #$wsId'),
-                    workspace: wsId == null ? null : wsMap[wsId],
-                    expanded: query.isNotEmpty || !_collapsed.contains(wsId),
-                    onToggle: () => _toggleGroup(wsId),
-                    onAccordionTick: _onAccordionTick,
-                    onNewSession: widget.onNewSessionForWorkspace,
-                    onRequestRemoveWorkspace:
-                        widget.onRequestRemoveWorkspace == null
-                        ? null
-                        : (ws) => unawaited(_confirmRemoveWorkspace(ws)),
-                    sessions: byWs[wsId] ?? const [],
-                    selectedSessionId: widget.selectedSessionId,
-                    pillMoving: _pillMoving,
-                    pendingSessionIds: widget.pendingSessionIds,
-                    runningSessionIds: widget.runningSessionIds,
-                    renamingId: _renamingId,
-                    renameController: _renameCtrl,
-                    renameFocus: _renameFocus,
-                    tileKeyFor: (id) =>
-                        _tileKeys.putIfAbsent(id, GlobalKey.new),
-                    onSelectSession: widget.onSelectSession,
-                    onQuickArchive: widget.onArchiveSession == null
-                        ? null
-                        : (s) => widget.onArchiveSession!(s, true),
-                    onCommitRename: _commitInlineRename,
-                    onCancelRename: _cancelInlineRename,
-                    actionsFor: (s) => _sessionActions(s, archived: false),
-                  ),
+              for (final wsId in groups.keys)
+                _WorkspaceGroup(
+                  key: ValueKey('ws-group-${wsId ?? 'free'}'),
+                  title: wsId == null
+                      ? '自由对话'
+                      : (wsMap[wsId]?.displayName ?? '工作区 #$wsId'),
+                  workspace: wsId == null ? null : wsMap[wsId],
+                  expanded: _expanded(wsId, query),
+                  onToggle: () => _toggleGroup(wsId),
+                  onAccordionTick: _onAccordionTick,
+                  onNewSession: widget.onNewSessionForWorkspace,
+                  onRenameWorkspace: widget.onRenameWorkspace == null
+                      ? null
+                      : _editAlias,
+                  onClearAlias: widget.onRenameWorkspace == null
+                      ? null
+                      : (ws) => widget.onRenameWorkspace!(ws, null),
+                  onRequestRemoveWorkspace:
+                      widget.onRequestRemoveWorkspace == null
+                      ? null
+                      : (ws) => unawaited(_confirmRemoveWorkspace(ws)),
+                  sessions: groups[wsId]!,
+                  selectedSessionId: widget.selectedSessionId,
+                  pillMoving: _pillMoving,
+                  pendingSessionIds: widget.pendingSessionIds,
+                  runningSessionIds: widget.runningSessionIds,
+                  renamingId: _renamingId,
+                  renameController: _renameCtrl,
+                  renameFocus: _renameFocus,
+                  tileKeyFor: (id) => _tileKeys.putIfAbsent(id, GlobalKey.new),
+                  onSelectSession: widget.onSelectSession,
+                  onQuickArchive: widget.onArchiveSession == null
+                      ? null
+                      : (s) => widget.onArchiveSession!(s, true),
+                  onCommitRename: _commitInlineRename,
+                  onCancelRename: _cancelInlineRename,
+                  actionsFor: (s) => _sessionActions(s, archived: false),
+                ),
               if (widget.hasMoreSessions)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
@@ -657,7 +717,7 @@ class _FlintSidebarState extends State<FlintSidebar>
                   loading: widget.loadingArchived,
                   hasMore: widget.hasMoreArchived,
                   loadingMore: widget.loadingMoreArchived,
-                  sessions: filteredArchived,
+                  sessions: archived,
                   selectedSessionId: widget.selectedSessionId,
                   pillMoving: _pillMoving,
                   pendingSessionIds: widget.pendingSessionIds,
@@ -675,6 +735,99 @@ class _FlintSidebarState extends State<FlintSidebar>
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _WorkspaceAliasDialog extends StatefulWidget {
+  const _WorkspaceAliasDialog({required this.workspace});
+
+  final Workspace workspace;
+
+  @override
+  State<_WorkspaceAliasDialog> createState() => _WorkspaceAliasDialogState();
+}
+
+class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
+  late String _value = widget.workspace.alias ?? '';
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final length = _value.trim().runes.length;
+    final valid =
+        length <= 64 && !RegExp(r'[\x00-\x1f\x7f-\x9f]').hasMatch(_value);
+    void save() {
+      if (valid) Navigator.of(context).pop(_value.trim());
+    }
+
+    return Center(
+      child: Material(
+        color: p.popover,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: p.divider),
+        ),
+        child: SizedBox(
+          width: 380,
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 12,
+              children: [
+                Text(
+                  '工作区别名',
+                  style: FlintText.style(
+                    size: 16,
+                    weight: FontWeight.w600,
+                    color: p.fg,
+                  ),
+                ),
+                TextFormField(
+                  key: const ValueKey('workspace-alias'),
+                  autofocus: true,
+                  initialValue: _value,
+                  onChanged: (text) => setState(() => _value = text),
+                  onFieldSubmitted: (_) => save(),
+                  style: FlintText.style(size: 14, color: p.fg),
+                  decoration: InputDecoration(
+                    filled: true,
+                    fillColor: p.surface,
+                    hintText: widget.workspace.name,
+                    hintStyle: FlintText.style(size: 14, color: p.muted),
+                    border: OutlineInputBorder(
+                      borderSide: BorderSide.none,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    isDense: true,
+                  ),
+                ),
+                Text(
+                  valid ? '留空恢复目录名，磁盘目录保持原名。' : '最多 64 个字符，不能包含控制字符。',
+                  style: FlintText.style(size: 13, color: p.muted),
+                ),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  spacing: 8,
+                  children: [
+                    FlintButton(
+                      label: '取消',
+                      onPressed: () => Navigator.of(context).pop(),
+                    ),
+                    FlintButton(
+                      label: '保存',
+                      primary: true,
+                      onPressed: valid ? save : null,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -980,6 +1133,8 @@ class _WorkspaceGroup extends StatefulWidget {
     required this.onToggle,
     required this.onAccordionTick,
     this.onNewSession,
+    required this.onRenameWorkspace,
+    required this.onClearAlias,
     required this.onRequestRemoveWorkspace,
     required this.sessions,
     required this.selectedSessionId,
@@ -1003,6 +1158,8 @@ class _WorkspaceGroup extends StatefulWidget {
   final VoidCallback onToggle;
   final VoidCallback onAccordionTick;
   final ValueChanged<Workspace>? onNewSession;
+  final ValueChanged<Workspace>? onRenameWorkspace;
+  final ValueChanged<Workspace>? onClearAlias;
   final ValueChanged<Workspace>? onRequestRemoveWorkspace;
   final List<ChatSession> sessions;
   final String? selectedSessionId;
@@ -1029,17 +1186,29 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
   void _openWorkspaceMenu(Offset anchor) {
     final ws = widget.workspace;
     final onRemove = widget.onRequestRemoveWorkspace;
-    if (ws == null || onRemove == null) return;
+    if (ws == null) return;
     _showFlintActionMenu(
       context: context,
       anchor: anchor,
       items: [
-        _ActionItem(
-          label: '解绑工作区',
-          icon: FlintGlyph.trash,
-          danger: true,
-          onTap: () => onRemove(ws),
-        ),
+        if (widget.onRenameWorkspace case final edit?)
+          _ActionItem(
+            label: '设置工作区别名',
+            icon: FlintGlyph.edit,
+            onTap: () => edit(ws),
+          ),
+        if (ws.alias != null && widget.onClearAlias != null)
+          _ActionItem(
+            label: '清空别名',
+            icon: FlintGlyph.close,
+            onTap: () => widget.onClearAlias!(ws),
+          ),
+        if (onRemove != null)
+          _ActionItem(
+            label: '解绑工作区',
+            icon: FlintGlyph.trash,
+            onTap: () => onRemove(ws),
+          ),
       ],
     );
   }
@@ -1048,8 +1217,10 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final canCreate = widget.workspace != null && widget.onNewSession != null;
-    final canRemove =
-        widget.workspace != null && widget.onRequestRemoveWorkspace != null;
+    final hasMenu =
+        widget.workspace != null &&
+        (widget.onRenameWorkspace != null ||
+            widget.onRequestRemoveWorkspace != null);
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Column(
@@ -1062,7 +1233,7 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: widget.onToggle,
-              onSecondaryTapUp: canRemove
+              onSecondaryTapUp: hasMenu
                   ? (d) => _openWorkspaceMenu(d.globalPosition)
                   : null,
               child: Container(
@@ -1125,7 +1296,7 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                       ),
                     ),
                     // Full-height clipped overlay keeps workspace title 100% wide at rest.
-                    if (canCreate || canRemove)
+                    if (canCreate || hasMenu)
                       Positioned(
                         right: 0,
                         top: 0,
@@ -1171,7 +1342,7 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                                               widget.workspace!,
                                             ),
                                           ),
-                                        if (canRemove)
+                                        if (hasMenu)
                                           _MiniMenuTrigger(
                                             tooltip: '工作区操作',
                                             onOpen: _openWorkspaceMenu,

@@ -178,6 +178,10 @@ pub enum DesktopCommand {
     DeleteSession {
         session_id: String,
     },
+    RenameWorkspace {
+        workspace_id: u32,
+        alias: Option<String>,
+    },
     RemoveWorkspace {
         workspace_id: u32,
     },
@@ -371,6 +375,8 @@ pub struct Workspace {
     pub cli: Option<crate::BackendCapabilities>,
     pub workspace_id: u32,
     pub name: String,
+    #[serde(default)]
+    pub alias: Option<String>,
     pub root_path: String,
 }
 

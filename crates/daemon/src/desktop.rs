@@ -1355,6 +1355,13 @@ impl Desktop {
                 self.terminals.retain(|(s, _, _)| *s != session_id);
                 Ok(DesktopReply::Accepted {})
             }
+            DesktopCommand::RenameWorkspace {
+                workspace_id,
+                alias,
+            } => {
+                workspace::rename(db, workspace_id, alias.as_deref())?;
+                Ok(DesktopReply::Accepted {})
+            }
             DesktopCommand::RemoveWorkspace { workspace_id } => {
                 self.reap()?;
                 let db = &self.owner.history;

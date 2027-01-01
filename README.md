@@ -98,6 +98,8 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 3. Open **Settings (`Ctrl+,`)** to add a provider endpoint and API key (stored via Windows DPAPI), then fetch and enable models.
 4. Add a local project folder from the sidebar to use workspace tools, diffs, and `/undo`.
 
+Right-click a workspace heading to set or clear its display alias. The folder keeps its original name. When reading earlier messages, click the down arrow to return to the latest output and resume automatic scrolling.
+
 ### Linux x86_64 & macOS arm64 (Daemon + CLI)
 
 ```bash
@@ -159,6 +161,7 @@ bash scripts/package-unix.sh --version 0.1.0-alpha
 | `Ctrl + Alt + B` | Toggle right Inspector |
 | `Ctrl + ,` | Open Settings |
 | `Ctrl + 1 .. 9` | Switch to recent session |
+| `Alt + ↑` / `Alt + ↓` | Select the previous / next visible session in sidebar order |
 | `Ctrl + V` | Paste text or screenshot |
 | `/` | Trigger Slash prompt templates |
 | `Enter` / `Shift + Enter` | Send / newline |

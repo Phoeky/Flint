@@ -1387,6 +1387,7 @@ sealed class DesktopCommand {
         'ArchiveSession' => DesktopCommandArchiveSession._decode(value),
         'PinSession' => DesktopCommandPinSession._decode(value),
         'DeleteSession' => DesktopCommandDeleteSession._decode(value),
+        'RenameWorkspace' => DesktopCommandRenameWorkspace._decode(value),
         'RemoveWorkspace' => DesktopCommandRemoveWorkspace._decode(value),
         'ExportSession' => DesktopCommandExportSession._decode(value),
         'ContinueExport' => DesktopCommandContinueExport._decode(value),
@@ -1678,6 +1679,25 @@ final class DesktopCommandDeleteSession extends DesktopCommand {
   Map<String, Object?> toJson() => {
     'type': 'DeleteSession',
     'session_id': _string(sessionId),
+  };
+}
+
+final class DesktopCommandRenameWorkspace extends DesktopCommand {
+  final int workspaceId;
+  final String? alias;
+  const DesktopCommandRenameWorkspace({required this.workspaceId, this.alias});
+  factory DesktopCommandRenameWorkspace._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id', 'alias'});
+    return DesktopCommandRenameWorkspace(
+      workspaceId: _u32(json['workspace_id']),
+      alias: _optional(json['alias'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'RenameWorkspace',
+    'workspace_id': _u32(workspaceId),
+    'alias': _optional(alias, _string),
   };
 }
 
@@ -2666,11 +2686,13 @@ final class Workspace {
   final BackendCapabilities? cli;
   final int workspaceId;
   final String name;
+  final String? alias;
   final String rootPath;
   const Workspace({
     this.cli,
     required this.workspaceId,
     required this.name,
+    this.alias,
     required this.rootPath,
   });
   factory Workspace.fromJson(Object? value) {
@@ -2679,6 +2701,7 @@ final class Workspace {
       cli: _optional(json['cli'], BackendCapabilities.fromJson),
       workspaceId: _u32(json['workspace_id']),
       name: _string(json['name']),
+      alias: _optional(json['alias'], _string),
       rootPath: _string(json['root_path']),
     );
   }
@@ -2686,6 +2709,7 @@ final class Workspace {
     'cli': cli?.toJson(),
     'workspace_id': _u32(workspaceId),
     'name': _string(name),
+    'alias': _optional(alias, _string),
     'root_path': _string(rootPath),
   };
 }

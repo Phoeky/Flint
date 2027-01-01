@@ -141,6 +141,8 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
         json!({"type":"RenameSession","session_id":"chat-1","title":"标题"}),
         json!({"type":"ArchiveSession","session_id":"chat-1","archived":true}),
         json!({"type":"PinSession","session_id":"chat-1","pinned":true}),
+        json!({"type":"RenameWorkspace","workspace_id":7,"alias":"桌面工程"}),
+        json!({"type":"RenameWorkspace","workspace_id":7,"alias":null}),
         json!({"type":"RemoveWorkspace","workspace_id":7}),
         json!({"type":"DeleteSession","session_id":"chat-1"}),
         json!({"type":"ExportSession","session_id":"chat-1","format":"Json"}),
@@ -330,7 +332,7 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
         cases.invalid::<DesktopCommand>(json!({"type":"SendCli","session_id":"chat-1","turn_id":"t","prompt":"检查", (field):"unknown"}));
     }
     cases.valid::<DesktopReply>(json!({"type":"Sessions","settings":settings,
-        "workspaces":[{"workspace_id":7,"root_path":root_path,"name":"示例","cli":{"kind":"Cli","modes":["Ask"],"can_pause":false,"can_resume":false,"can_intercept_effects":false}}],
+        "workspaces":[{"workspace_id":7,"root_path":root_path,"name":"示例","alias":"桌面工程","cli":{"kind":"Cli","modes":["Ask"],"can_pause":false,"can_resume":false,"can_intercept_effects":false}}],
         "sessions":[{"session_id":"chat-1","workspace_id":7,"label":"示例","after":"0","cli":true}]}))?;
     let workspace = json!({"workspace_id":7,"root_path":root_path,"name":"示例"});
     cases.valid::<DesktopReply>(json!({"type":"WorkspaceAdded","workspace":workspace}))?;

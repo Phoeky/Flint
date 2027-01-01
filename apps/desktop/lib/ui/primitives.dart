@@ -11,6 +11,10 @@ import 'tokens.dart';
 bool isComposingText(TextEditingValue value) =>
     value.isComposingRangeValid && !value.composing.isCollapsed;
 
+extension WorkspaceLabel on Workspace {
+  String get displayName => alias ?? name;
+}
+
 extension ModelCatalogExt on DesktopSettings {
   Iterable<ModelConfig> get availableModels {
     final enabledProviders = providers

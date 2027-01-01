@@ -368,7 +368,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
           children: [
             Expanded(
               child: Text(
-                ws.name,
+                ws.displayName,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: FlintText.style(

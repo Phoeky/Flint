@@ -459,6 +459,49 @@ fn legacy_desktop_catalog_migrates_in_place_without_reassigning_chats() -> Test 
 }
 
 #[test]
+fn workspace_alias_only_changes_the_catalog_display_name() -> Test {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("original");
+    std::fs::create_dir(&root)?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("private"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let add = Command::AddWorkspace {
+        root_path: root.to_string_lossy().into_owned(),
+    };
+    let Reply::WorkspaceAdded { workspace } = client.command(&add)? else {
+        panic!("workspace")
+    };
+    let rename = |alias| Command::RenameWorkspace {
+        workspace_id: workspace.workspace_id,
+        alias,
+    };
+    assert!(client.command(&rename(Some("x".repeat(65)))).is_err());
+    for alias in [Some("工程".to_string()), None] {
+        assert!(matches!(
+            client.command(&rename(alias.clone()))?,
+            Reply::Accepted {}
+        ));
+        let Reply::Sessions {
+            workspaces: Some(projects),
+            ..
+        } = client.command(&Command::Sessions {
+            before: None,
+            archived: None,
+        })?
+        else {
+            panic!("catalog")
+        };
+        assert_eq!(projects[0].alias, alias);
+        assert_eq!(projects[0].name, "original");
+        assert_eq!(projects[0].root_path, workspace.root_path);
+        assert!(root.is_dir());
+    }
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn workspace_chats_restore_choices_and_use_only_their_current_rules_and_quote() -> Test {
     use flint_protocol::ReasoningEffort;
     let temp = tempfile::tempdir()?;

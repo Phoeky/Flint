@@ -98,6 +98,8 @@ flowchart TB
 3. 打开 **设置（`Ctrl+,`）** 配置厂商端点与 API Key（通过 Windows DPAPI 存储），拉取并启用模型。
 4. 在左侧栏添加本地项目目录，即可使用工作区工具、Diff 审查与按轮 `/undo`。
 
+右键工作区标题可设置或清空显示别名，磁盘目录保留原名。回看历史消息时，点击向下箭头可回到底部并恢复自动跟随。
+
 ### Linux x86_64 与 macOS arm64（Daemon + CLI）
 
 ```bash
@@ -159,6 +161,7 @@ bash scripts/package-unix.sh --version 0.1.0-alpha
 | `Ctrl + Alt + B` | 展开 / 收起右侧检查器 |
 | `Ctrl + ,` | 打开设置 |
 | `Ctrl + 1 .. 9` | 切换至最近会话 |
+| `Alt + ↑` / `Alt + ↓` | 按侧栏顺序切换到上一个 / 下一个可见会话 |
 | `Ctrl + V` | 粘贴文本或截图 |
 | `/` | 唤出 Slash 提示词模板 |
 | `Enter` / `Shift + Enter` | 发送 / 换行 |

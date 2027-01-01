@@ -67,6 +67,7 @@ fn workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
         workspace_id: row.get(0)?,
         name: row.get(1)?,
         root_path: row.get(2)?,
+        alias: row.get(3)?,
     })
 }
 
@@ -479,10 +480,19 @@ impl History {
         Ok(())
     }
 
+    fn workspace_query(&self) -> Result<&'static str> {
+        // cli-status can open a read-only catalog before the desktop migrates it.
+        if self.db.column_exists(None, "desktop_workspaces", "alias")? {
+            Ok("SELECT id,name,root_path,alias FROM desktop_workspaces")
+        } else {
+            Ok("SELECT id,name,root_path,NULL FROM desktop_workspaces")
+        }
+    }
+
     pub fn workspaces(&self) -> Result<Vec<Workspace>> {
         let mut query = self
             .db
-            .prepare_cached("SELECT id,name,root_path FROM desktop_workspaces ORDER BY id DESC")?;
+            .prepare_cached(&format!("{} ORDER BY id DESC", self.workspace_query()?))?;
         Ok(query
             .query_map([], workspace)?
             .collect::<rusqlite::Result<_>>()?)
@@ -492,7 +502,7 @@ impl History {
         Ok(self
             .db
             .query_row(
-                "SELECT id,name,root_path FROM desktop_workspaces WHERE id=?1",
+                &format!("{} WHERE id=?1", self.workspace_query()?),
                 [id],
                 workspace,
             )
@@ -503,7 +513,7 @@ impl History {
         Ok(self.db.query_row(
             "INSERT INTO desktop_workspaces(id,name,root_path)
              VALUES ((SELECT workspace+1 FROM desktop_sequence),?1,?2)
-             ON CONFLICT(root_path) DO UPDATE SET name=excluded.name RETURNING id,name,root_path",
+             ON CONFLICT(root_path) DO UPDATE SET name=excluded.name RETURNING id,name,root_path,alias",
             params![name, root],
             workspace,
         )?)

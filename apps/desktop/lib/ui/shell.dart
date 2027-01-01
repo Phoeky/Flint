@@ -27,7 +27,7 @@ import 'transcript.dart';
 /// - Seamless borderless top bar with ONE single Inspector toggle button
 /// - Spacious borderless `FlintWelcome` <-> `FlintTranscript` via `FlintFadeIn`
 /// - Full keyboard shortcuts (`Ctrl+N`, `Ctrl+K`, `Ctrl+B`, `Ctrl+Alt+B`,
-///   `Ctrl+,`, `Ctrl+1..9`, `Esc`)
+///   `Ctrl+,`, `Ctrl+1..9`, `Alt+Up/Down`, `Esc`)
 class FlintShell extends StatefulWidget {
   const FlintShell({
     super.key,
@@ -58,9 +58,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   static const _maxRight = 520.0;
 
   final _composerCtrl = TextEditingController();
+  final _composerKey = GlobalKey();
+  final _composerHeight = ValueNotifier<double>(224);
   final _composerFocus = FocusNode();
   final _searchCtrl = TextEditingController();
   final _searchFocus = FocusNode();
+  final _sidebarKey = GlobalKey<FlintSidebarState>();
   final _topTitleCtrl = TextEditingController();
   final _topTitleFocus = FocusNode();
 
@@ -160,6 +163,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   final Map<int, String?> _branches = {};
   final Map<int, bool> _directWorkspaces = {};
+  final _renamingWorkspaces = <int>{};
   List<PromptTemplate> _promptTemplates = const [];
   int? _promptTemplatesWsId;
   bool _promptTemplatesLoaded = false;
@@ -174,7 +178,16 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   void initState() {
     super.initState();
     _windowChannel.setMethodCallHandler(_handleWindowCall);
+    _measureComposer();
     unawaited(_bootstrap());
+  }
+
+  void _measureComposer() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final height = _composerKey.currentContext?.size?.height;
+      if (height != null) _composerHeight.value = height;
+    });
   }
 
   @override
@@ -185,6 +198,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       c.dispose();
     }
     _composerCtrl.dispose();
+    _composerHeight.dispose();
     _composerFocus.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
@@ -810,6 +824,45 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
+  Future<void> _renameWorkspace(Workspace target, String? alias) async {
+    if (!_renamingWorkspaces.add(target.workspaceId)) {
+      _showNotice('正在保存该工作区的别名，请稍后重试');
+      return;
+    }
+    try {
+      final reply = await _exec(
+        DesktopCommandRenameWorkspace(
+          workspaceId: target.workspaceId,
+          alias: alias,
+        ),
+      );
+      if (!mounted) return;
+      if (reply is! DesktopReplyAccepted) throw const FormatException();
+      // Keep the loaded session pages and current CLI capabilities in place.
+      setState(() {
+        _workspaces = [
+          for (final ws in _workspaces)
+            if (ws.workspaceId == target.workspaceId)
+              Workspace(
+                workspaceId: ws.workspaceId,
+                name: ws.name,
+                rootPath: ws.rootPath,
+                cli: ws.cli,
+                alias: alias,
+              )
+            else
+              ws,
+        ];
+      });
+    } on BackendErrorRejected catch (e) {
+      if (mounted) setState(() => _sendError = e.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '更新工作区别名失败，请检查 Daemon 连接');
+    } finally {
+      _renamingWorkspaces.remove(target.workspaceId);
+    }
+  }
+
   Future<void> _removeWorkspaceNow(Workspace target) async {
     try {
       await _exec(
@@ -819,7 +872,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _branches.remove(target.workspaceId);
       _directWorkspaces.remove(target.workspaceId);
       await _refreshSessionCatalog(includeArchived: _archivedExpanded);
-      _showNotice('已解绑工作区「${target.name}」（本地目录已保留）');
+      _showNotice('已解绑工作区「${target.displayName}」（本地目录已保留）');
     } on BackendErrorRejected catch (e) {
       if (mounted) setState(() => _sendError = e.reason);
     } on Object {
@@ -1385,6 +1438,24 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       }
       return KeyEventResult.handled;
     }
+    if (_leftOpen &&
+        !_showSettings &&
+        !_showSearchPalette &&
+        !_renamingTopTitle &&
+        !_confirmingQuit) {
+      final down = const SingleActivator(
+        LogicalKeyboardKey.arrowDown,
+        alt: true,
+      ).accepts(event, hw);
+      final up = const SingleActivator(
+        LogicalKeyboardKey.arrowUp,
+        alt: true,
+      ).accepts(event, hw);
+      if ((down || up) &&
+          _sidebarKey.currentState?.selectAdjacent(forward: down) == true) {
+        return KeyEventResult.handled;
+      }
+    }
     for (var i = 0; i < math.min(9, _sessions.length); i++) {
       final key = LogicalKeyboardKey(LogicalKeyboardKey.digit1.keyId + i);
       if (SingleActivator(key, control: true).accepts(event, hw)) {
@@ -1413,8 +1484,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         if (entry.value.generating.value != null) entry.key,
     };
 
-    return Focus(
-      canRequestFocus: false,
+    return FocusScope(
+      autofocus: true,
       onKeyEvent: _handleGlobalShortcut,
       child: Scaffold(
         backgroundColor: p.bg,
@@ -1446,6 +1517,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                     },
                     child: RepaintBoundary(
                       child: FlintSidebar(
+                        key: _sidebarKey,
                         workspaces: _workspaces,
                         sessions: _sessions,
                         archivedSessions: _archivedSessions,
@@ -1471,6 +1543,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         onLoadMoreArchived: () =>
                             unawaited(_loadMoreArchived()),
                         onRenameSession: _renameSession,
+                        onRenameWorkspace: _renameWorkspace,
                         onPinSession: (s, pinned) =>
                             unawaited(_pinSession(s, pinned)),
                         onArchiveSession: (s, archived) =>
@@ -1557,12 +1630,24 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                                   left: 0,
                                   right: 0,
                                   bottom: 0,
-                                  child: _buildFloatingComposer(
-                                    p,
-                                    activeCtrl,
-                                    activeWs,
-                                    activeBranch,
-                                  ),
+                                  child:
+                                      NotificationListener<
+                                        SizeChangedLayoutNotification
+                                      >(
+                                        onNotification: (_) {
+                                          _measureComposer();
+                                          return false;
+                                        },
+                                        child: SizeChangedLayoutNotifier(
+                                          key: _composerKey,
+                                          child: _buildFloatingComposer(
+                                            p,
+                                            activeCtrl,
+                                            activeWs,
+                                            activeBranch,
+                                          ),
+                                        ),
+                                      ),
                                 ),
                               ],
                             ),
@@ -1713,7 +1798,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   ) {
     final activeMeta = _activeMeta;
     final sessionTitle = activeMeta?.label ?? '新对话';
-    final wsName = activeWs?.name;
+    final wsName = activeWs?.displayName;
     final pending = activeCtrl?.pendingCount ?? 0;
     if (pending > 0) _lastPending = pending;
 
@@ -1736,12 +1821,16 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                 spacing: 6,
                 children: [
                   if (wsName != null) ...[
-                    Text(
-                      wsName,
-                      style: FlintText.style(
-                        size: 13,
-                        weight: FontWeight.w500,
-                        color: p.muted,
+                    Flexible(
+                      child: Text(
+                        wsName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 13,
+                          weight: FontWeight.w500,
+                          color: p.muted,
+                        ),
                       ),
                     ),
                     Text(
@@ -2065,7 +2154,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     } else {
       content = ListenableBuilder(
         key: ValueKey(stageKey),
-        listenable: activeCtrl,
+        listenable: Listenable.merge([activeCtrl, _composerHeight]),
         builder: (context, _) {
           if (activeCtrl.length == 0) {
             if (activeCtrl.status == SessionStatus.connecting) {
@@ -2086,7 +2175,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           }
           return FlintTranscript(
             session: activeCtrl,
-            bottomPadding: 224,
+            bottomPadding: _composerHeight.value + 16,
             onOpenInspector: () => _setRightOpen(true, tab: 2),
             onOpenChanges: () {
               setState(() => _focusChangePath = null);
@@ -2751,7 +2840,11 @@ class _FlintWelcome extends StatelessWidget {
               ),
               const SizedBox(height: 16),
               Text(
-                workspace != null ? '在 ${workspace!.name} 中开始工作' : '准备就绪',
+                workspace != null
+                    ? '在 ${workspace!.displayName} 中开始工作'
+                    : '准备就绪',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
                 style: FlintText.style(
                   size: 22,

@@ -62,6 +62,16 @@ pub(super) fn add(db: &History, path: &str) -> Result<Workspace> {
     db.add_workspace(name, path).map_err(unavailable)
 }
 
+pub(super) fn rename(db: &History, id: u32, alias: Option<&str>) -> Result<()> {
+    db.rename_workspace(id, alias).map_err(|error| match error {
+        flint_storage::HistoryError::Invalid("invalid workspace alias") => {
+            rejected("工作区别名最多 64 个字符，不能包含控制字符")
+        }
+        flint_storage::HistoryError::Invalid(_) => rejected("工作区不存在"),
+        other => unavailable(other),
+    })
+}
+
 pub(super) fn root(db: &History, id: u32) -> Result<PathBuf> {
     let project = db
         .workspace(id)
