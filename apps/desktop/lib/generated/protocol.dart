@@ -1422,6 +1422,7 @@ sealed class DesktopCommand {
         'Changes' => DesktopCommandChanges._decode(value),
         'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
         'Undo' => DesktopCommandUndo._decode(value),
+        'Redo' => DesktopCommandRedo._decode(value),
         'TrimTools' => DesktopCommandTrimTools._decode(value),
         'SendCli' => DesktopCommandSendCli._decode(value),
         'UploadImage' => DesktopCommandUploadImage._decode(value),
@@ -2429,6 +2430,25 @@ final class DesktopCommandUndo extends DesktopCommand {
   };
 }
 
+final class DesktopCommandRedo extends DesktopCommand {
+  final String sessionId;
+  final String turnId;
+  const DesktopCommandRedo({required this.sessionId, required this.turnId});
+  factory DesktopCommandRedo._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id', 'turn_id'});
+    return DesktopCommandRedo(
+      sessionId: _string(json['session_id']),
+      turnId: _string(json['turn_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'Redo',
+    'session_id': _string(sessionId),
+    'turn_id': _string(turnId),
+  };
+}
+
 final class DesktopCommandTrimTools extends DesktopCommand {
   final String sessionId;
   const DesktopCommandTrimTools({required this.sessionId});
@@ -2881,12 +2901,14 @@ final class FileChange {
   final String path;
   final HistoryArtifact diff;
   final bool undone;
+  final bool? canRedo;
   const FileChange({
     required this.turnId,
     required this.number,
     required this.path,
     required this.diff,
     required this.undone,
+    this.canRedo,
   });
   factory FileChange.fromJson(Object? value) {
     final json = _object(value);
@@ -2896,6 +2918,7 @@ final class FileChange {
       path: _string(json['path']),
       diff: HistoryArtifact.fromJson(json['diff']),
       undone: _boolean(json['undone']),
+      canRedo: _optional(json['can_redo'], _boolean),
     );
   }
   Map<String, Object?> toJson() => {
@@ -2904,6 +2927,7 @@ final class FileChange {
     'path': _string(path),
     'diff': diff.toJson(),
     'undone': _boolean(undone),
+    'can_redo': _optional(canRedo, _boolean),
   };
 }
 

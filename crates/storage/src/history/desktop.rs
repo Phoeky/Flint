@@ -118,6 +118,15 @@ impl History {
              CREATE TABLE IF NOT EXISTS desktop_undo (
                 session_id TEXT NOT NULL, turn_no INTEGER NOT NULL, completed INTEGER NOT NULL,
                 PRIMARY KEY(session_id,turn_no)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_redo (
+                session_id TEXT NOT NULL, turn_no INTEGER NOT NULL, path TEXT NOT NULL,
+                existed INTEGER NOT NULL CHECK(existed IN (0,1)),
+                read_only INTEGER NOT NULL CHECK(read_only IN (0,1)),
+                byte_len INTEGER NOT NULL CHECK(byte_len >= 0),
+                inline_bytes BLOB, blob_hash TEXT REFERENCES blobs(blob_hash),
+                restored_stamp BLOB,
+                PRIMARY KEY(session_id,turn_no,path),
+                FOREIGN KEY(session_id,turn_no) REFERENCES turns(session_id,turn_no)) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_worktrees (
                 session_id TEXT NOT NULL, turn_no INTEGER NOT NULL,
                 repository TEXT NOT NULL, checkout TEXT NOT NULL UNIQUE,

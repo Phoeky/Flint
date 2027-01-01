@@ -352,11 +352,21 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopReply>(check.clone())?;
     check["files"][0]["matches"] = json!("true");
     cases.invalid::<DesktopReply>(check);
+    cases.valid::<DesktopCommand>(json!({"type":"Undo","session_id":"chat-1","turn_id":"edit"}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"Redo","session_id":"chat-1","turn_id":"edit"}))?;
+    cases.invalid::<DesktopCommand>(
+        json!({"type":"Redo","session_id":"chat-1","turn_id":"edit","force":true}),
+    );
     cases.valid::<DesktopReply>(json!({
         "type":"Changes","files":[{"turn_id":"edit","number":2,"path":"a.txt","undone":false,
             "diff":{"call_id":"diff-1","kind":"Diff","body":{"type":"Inline","text":"新增"}}}],
         "next_before":2,"worktrees":[{"turn_id":"edit","path":"任务 目录",
             "branch":"flint/task-1","base_commit":"a".repeat(40),"verified":false}]
+    }))?;
+    cases.valid::<DesktopReply>(json!({
+        "type":"Changes","files":[{"turn_id":"edit","number":2,"path":"a.txt","undone":true,"can_redo":true,
+            "diff":{"call_id":"diff-1","kind":"Diff","body":{"type":"Inline","text":"新增"}}}],
+        "next_before":null
     }))?;
     cases.valid::<DesktopReply>(json!({"type":"Sessions","settings":settings,"workspaces":[workspace],"sessions":[{"session_id":"chat-1","workspace_id":7,"label":"示例","after":"0"}]}))?;
     for effort in ["off", "low", "medium", "high", "xhigh"] {

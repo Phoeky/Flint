@@ -3534,4 +3534,193 @@ void main() {
       expect(find.text('委派子任务'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'Undo/Redo UI sync, external diff delta preview, line numbers, and Markdown code/inline selection polish',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 860));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      // 1. External blob preview extracts +100 -52 before expanding.
+      final externalDiff = HistoryArtifact(
+        callId: 'diff-ext',
+        kind: ArtifactKind.diff,
+        body: HistoryBodyExternal(
+          blob: BlobRef(
+            hash: 'a' * 64,
+            bytes: WireU64('5200'),
+            mediaType: 'text/plain',
+            preview: InlineText(
+              '--- a/src/game/bot-pool.ts\n'
+              '+++ b/src/game/bot-pool.ts\n'
+              '@@ -9,52 +9,100 @@\n'
+              '-old line\n'
+              '+new line\n',
+            ),
+          ),
+        ),
+      );
+      final delta = countDiffDelta(externalDiff);
+      expect(delta, isNotNull);
+      expect(delta!.added, 100);
+      expect(delta.removed, 52);
+
+      // 2. FlintDiffView renders old/new line numbers & Markdown code block shows
+      //    line count, line numbers, and translucent inline code fill.
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: ListView(
+              children: const [
+                FlintMarkdown(
+                  text:
+                      '降低 `App.tsx` 复杂度：\n\n'
+                      '```bash\n'
+                      'npm test\n'
+                      'npm run build\n'
+                      '```',
+                ),
+                FlintDiffView(
+                  text:
+                      '--- a/a.ts\n'
+                      '+++ b/a.ts\n'
+                      '@@ -9,2 +9,3 @@\n'
+                      ' const keep = 1;\n'
+                      '-const oldVal = 2;\n'
+                      '+const newVal = 3;\n'
+                      '+const extra = 4;\n',
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Code block header shows language + line count.
+      expect(find.text('bash'), findsOneWidget);
+      expect(find.text('2 行'), findsOneWidget);
+      // Inline code uses translucent background so selection highlight shows through.
+      final richWidgets = tester.widgetList<Text>(find.byType(Text));
+      TextSpan? inlineCodeSpan;
+      for (final t in richWidgets) {
+        final span = t.textSpan;
+        if (span is TextSpan && span.children != null) {
+          for (final child in span.children!) {
+            if (child is TextSpan &&
+                (child.text?.contains('App.tsx') ?? false)) {
+              inlineCodeSpan = child;
+            }
+          }
+        }
+      }
+      expect(inlineCodeSpan, isNotNull);
+      expect(inlineCodeSpan!.style?.backgroundColor?.a, lessThan(0.5));
+      // Diff viewer displays parsed line numbers 9, 10, 11.
+      expect(find.text('9'), findsWidgets);
+      expect(find.text('10'), findsWidgets);
+      expect(find.text('11'), findsOneWidget);
+
+      // 3. End-to-end Undo <-> Redo synchronization between Transcript card and Inspector.
+      var undone = false;
+      var undoCalls = 0;
+      var redoCalls = 0;
+      final ctrl = _makeController(
+        command: (cmd) async {
+          if (cmd is DesktopCommandChanges) {
+            return DesktopReplyChanges(
+              files: [
+                FileChange(
+                  turnId: 'turn-1',
+                  number: 1,
+                  path: 'src/game/bot-pool.ts',
+                  undone: undone,
+                  canRedo: undone ? true : null,
+                  diff: externalDiff,
+                ),
+              ],
+            );
+          }
+          if (cmd is DesktopCommandUndo) {
+            undoCalls++;
+            undone = true;
+            return const DesktopReplyAccepted();
+          }
+          if (cmd is DesktopCommandRedo) {
+            redoCalls++;
+            undone = false;
+            return const DesktopReplyAccepted();
+          }
+          return const DesktopReplyAccepted();
+        },
+      );
+      addTearDown(ctrl.dispose);
+
+      ctrl.synchronize(
+        HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '优化代码',
+              assistantText: '已完成修改。',
+              askState: AskState.answered,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [externalDiff],
+            ),
+          ],
+        ),
+      );
+      ctrl.setCaughtUp(true);
+      await ctrl.refreshLiveChanges();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: Row(
+              children: [
+                Expanded(child: FlintTranscript(session: ctrl)),
+                SizedBox(
+                  width: 360,
+                  child: FlintInspector(
+                    session: ctrl,
+                    tab: 1,
+                    visible: true,
+                    onTabChanged: (_) {},
+                    onClose: () {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // External diff badge +100 -52 appears immediately without expanding.
+      expect(find.text('+100'), findsWidgets);
+      expect(find.text('-52'), findsWidgets);
+      expect(find.text('已更改 1 个文件'), findsOneWidget);
+      expect(find.byKey(const ValueKey('undo-turn-turn-1')), findsOneWidget);
+
+      // Click Undo in inspector -> both inspector & transcript update to undone + redo buttons.
+      await tester.tap(find.byKey(const ValueKey('undo-turn-turn-1')));
+      await tester.pumpAndSettle();
+      expect(undoCalls, 1);
+      expect(find.text('已撤销 1 个文件'), findsOneWidget);
+      expect(find.text('已还原磁盘'), findsOneWidget);
+      expect(find.byKey(const ValueKey('redo-turn-turn-1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('turn-redo-1')), findsOneWidget);
+
+      // Click Redo in transcript bottom card -> both panels revert to active changed state.
+      await tester.tap(find.byKey(const ValueKey('turn-redo-1')));
+      await tester.pumpAndSettle();
+      expect(redoCalls, 1);
+      expect(find.text('已更改 1 个文件'), findsOneWidget);
+      expect(find.byKey(const ValueKey('undo-turn-turn-1')), findsOneWidget);
+    },
+  );
 }

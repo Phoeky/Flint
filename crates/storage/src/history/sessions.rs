@@ -202,6 +202,12 @@ impl History {
         tx.execute("DELETE FROM blob_refs WHERE owner_kind='snapshot' AND (blob_hash,owner_key) IN (
              SELECT blob_hash,length(CAST(snapshot_id AS BLOB))||':'||snapshot_id||':'||target_index
              FROM snapshot_files JOIN snapshots USING(snapshot_id) WHERE session_id=?1 AND blob_hash IS NOT NULL)",[&session])?;
+        if tx.table_exists(None, "desktop_redo")? {
+            tx.execute("DELETE FROM blob_refs WHERE owner_kind='redo' AND (blob_hash,owner_key) IN (
+                 SELECT blob_hash,length(CAST(session_id AS BLOB))||':'||session_id||':'||turn_no||':'||
+                        length(CAST(path AS BLOB))||':'||path FROM desktop_redo WHERE session_id=?1 AND blob_hash IS NOT NULL)",[&session])?;
+            tx.execute("DELETE FROM desktop_redo WHERE session_id=?1", [&session])?;
+        }
         // Only stores that have hosted a code plan install the v12 tables.
         // Both v11 and v12 store events under the final name session_events.
         if tx.table_exists(None, "code_tasks")? {

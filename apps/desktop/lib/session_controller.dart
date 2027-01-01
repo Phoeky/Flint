@@ -1744,7 +1744,8 @@ final class SessionController extends ChangeNotifier {
         calls.clear();
       } else if (file.number != last.number ||
           file.turnId != last.turnId ||
-          file.undone != last.undone) {
+          file.undone != last.undone ||
+          (file.canRedo ?? false) != (last.canRedo ?? false)) {
         throw invalid;
       }
       if (!paths.add(file.path) ||
@@ -1839,6 +1840,46 @@ final class SessionController extends ChangeNotifier {
     _undoNotice = notice;
     _changesVersion++;
     reviewRevision.value++;
+    unawaited(refreshLiveChanges());
+  }
+
+  Future<void> redoTurn(FileChange file, int version) async {
+    if (!canUndo ||
+        !file.undone ||
+        file.canRedo != true ||
+        version != _changesVersion) {
+      return;
+    }
+    _undoing = true;
+    reviewRevision.value++;
+    String notice;
+    try {
+      final reply = await command!(
+        DesktopCommandRedo(
+          sessionId: feed.cursor.sessionId,
+          turnId: file.turnId,
+        ),
+      );
+      if (reply is! DesktopReplyAccepted) throw const FormatException();
+      notice = '已恢复第 ${file.number} 轮的更改';
+    } on BackendErrorRejected catch (error) {
+      notice = error.reason;
+    } on Object catch (error) {
+      if (error is! BackendError &&
+          error is! PipeDisconnected &&
+          error is! FormatException &&
+          error is! StateError) {
+        rethrow;
+      }
+      notice = '未收到恢复确认，请核对变更。不会自动重发。';
+    } finally {
+      _undoing = false;
+    }
+    if (_closed) return;
+    _undoNotice = notice;
+    _changesVersion++;
+    reviewRevision.value++;
+    unawaited(refreshLiveChanges());
   }
 }
 

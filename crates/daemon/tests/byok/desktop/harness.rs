@@ -2699,7 +2699,110 @@ fn turn_diff_and_undo_survive_restart_and_refuse_external_changes() -> Test {
         panic!("changes")
     };
     assert_eq!(files.len(), 2);
-    assert!(files.iter().all(|f| f.undone));
+    assert!(files.iter().all(|f| f.undone && f.can_redo == Some(true)));
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn undo_and_redo_round_trip_restores_and_reapplies_changes_safely() -> Test {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("工程");
+    fs::create_dir(&root)?;
+    let source = root.join("甲.txt");
+    let original = "开始\r\n保留\r\n";
+    let updated = "结束\r\n保留\r\n";
+    let large_created = "内容".repeat(3000);
+    fs::write(&source, original)?;
+    let created = root.join("新.txt");
+    let store = temp.path().join("store");
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    let created_payload = large_created.clone();
+    let worker = thread::spawn(move || {
+        respond(
+            &listener,
+            &calls(&[
+                (
+                    "apply_patch",
+                    json!({"path":"甲.txt","patch":"@@ -1,1 +1,1 @@\n-开始\n+结束\n"}),
+                ),
+                (
+                    "create_file",
+                    json!({"path":"新.txt","text":created_payload}),
+                ),
+            ]),
+        );
+        respond(&listener, &full_body());
+    });
+    client.command(&send(&session, "edit", "修改"))?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    workflow(&mut client, &mut cursor, completed)?;
+    worker.join().expect("provider");
+    assert_eq!(fs::read_to_string(&source)?, updated);
+    assert_eq!(fs::read_to_string(&created)?, large_created);
+
+    let changes = Command::Changes {
+        session_id: session.clone(),
+        before: None,
+    };
+    let undo = Command::Undo {
+        session_id: session.clone(),
+        turn_id: "edit".into(),
+    };
+    let redo = Command::Redo {
+        session_id: session.clone(),
+        turn_id: "edit".into(),
+    };
+
+    // Cannot redo before an undo.
+    assert!(client.command(&redo).is_err());
+
+    // First undo restores modified file and removes created file, exposing can_redo.
+    client.command(&undo)?;
+    assert_eq!(fs::read_to_string(&source)?, original);
+    assert!(!created.exists());
+    let Reply::Changes { files, .. } = client.command(&changes)? else {
+        panic!("changes")
+    };
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| f.undone && f.can_redo == Some(true)));
+
+    // Redo must fail closed if the user edited a file after undo.
+    fs::write(&source, "用户手工改写\r\n")?;
+    assert!(client.command(&redo).is_err());
+    assert_eq!(fs::read_to_string(&source)?, "用户手工改写\r\n");
+    assert!(!created.exists());
+
+    // Restoring exact post-undo bytes lets redo succeed cleanly across daemon restart.
+    fs::write(&source, original)?;
+    drop(client);
+    server.shutdown()?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    client.command(&redo)?;
+    assert_eq!(fs::read_to_string(&source)?, updated);
+    assert_eq!(fs::read_to_string(&created)?, large_created);
+    let Reply::Changes { files, .. } = client.command(&changes)? else {
+        panic!("changes")
+    };
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| !f.undone && f.can_redo.is_none()));
+
+    // A second undo -> redo cycle proves desktop_changes.expected was refreshed.
+    client.command(&undo)?;
+    assert_eq!(fs::read_to_string(&source)?, original);
+    assert!(!created.exists());
+    client.command(&redo)?;
+    assert_eq!(fs::read_to_string(&source)?, updated);
+    assert_eq!(fs::read_to_string(&created)?, large_created);
+
     drop(client);
     server.shutdown()?;
     Ok(())

@@ -1,17 +1,68 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../generated/protocol.dart';
 import '../markdown_blocks.dart';
 import 'primitives.dart';
 import 'syntax.dart';
 import 'tokens.dart';
 
-/// Borderless, crisp Markdown renderer with fenced code blocks, tables, lists,
-/// quotes, inline code pills, and animated copy buttons.
+final _hunkHeaderPattern = RegExp(
+  r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@',
+);
+
+/// Computes added/removed line counts from a loaded diff body or from the
+/// cumulative hunk header stored in an external blob preview.
+({int added, int removed})? countDiffDelta(
+  HistoryArtifact diff, {
+  String? loadedBody,
+}) {
+  final text =
+      loadedBody ??
+      switch (diff.body) {
+        HistoryBodyInline(:final text) => text.value,
+        HistoryBodyExternal(:final blob) => blob.preview.value,
+      };
+  if (loadedBody != null || diff.body is HistoryBodyInline) {
+    var added = 0;
+    var removed = 0;
+    var isDiff = false;
+    for (final line in text.split('\n')) {
+      if (line.startsWith('@@ ') ||
+          line.startsWith('--- ') ||
+          line.startsWith('+++ ')) {
+        isDiff = true;
+      } else if (line.startsWith('+')) {
+        added++;
+        isDiff = true;
+      } else if (line.startsWith('-')) {
+        removed++;
+        isDiff = true;
+      }
+    }
+    return isDiff ? (added: added, removed: removed) : null;
+  }
+  for (final line in text.split('\n')) {
+    final m = _hunkHeaderPattern.firstMatch(line);
+    if (m != null) {
+      final removed = int.tryParse(m.group(2) ?? '1');
+      final added = int.tryParse(m.group(4) ?? '1');
+      if (removed != null && added != null) {
+        return (added: added, removed: removed);
+      }
+    }
+  }
+  return null;
+}
+
+/// Crisp monochrome Markdown renderer with bordered fenced code blocks,
+/// line numbers, tables, lists, quotes, selection-safe inline code pills,
+/// and animated copy buttons.
 class FlintMarkdown extends StatelessWidget {
-  const FlintMarkdown({super.key, required this.text});
+  const FlintMarkdown({super.key, required this.text, this.compact = false});
 
   final String text;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -22,70 +73,143 @@ class FlintMarkdown extends StatelessWidget {
       blocks.add(tail);
     }
     if (blocks.isEmpty) {
-      return Text(text, style: FlintText.body);
+      return Text(
+        text,
+        style: compact ? FlintText.body.copyWith(fontSize: 13) : FlintText.body,
+      );
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 10,
+      spacing: compact ? 6 : 10,
       children: [
         for (final block in blocks)
           if (block.kind == BlockKind.code)
-            _CodeBlock(language: block.language, code: block.text)
+            _CodeBlock(
+              language: block.language,
+              code: block.text,
+              compact: compact,
+            )
           else
-            _RichParagraphs(text: block.text),
+            _RichParagraphs(text: block.text, compact: compact),
       ],
     );
   }
 }
 
 class _CodeBlock extends StatelessWidget {
-  const _CodeBlock({required this.language, required this.code});
+  const _CodeBlock({
+    required this.language,
+    required this.code,
+    this.compact = false,
+  });
 
   final String language;
   final String code;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 6, 6, 2),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    language.isEmpty ? 'code' : language,
-                    style: FlintText.style(
-                      size: 11,
-                      color: p.muted,
-                      monospace: true,
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final cleanCode = code.endsWith('\n')
+        ? code.substring(0, code.length - 1)
+        : code;
+    final lines = cleanCode.isEmpty ? const [''] : cleanCode.split('\n');
+    final lineCount = lines.length;
+    final fontSize = compact ? 12.0 : 12.5;
+    final gutterDigits = lineCount.toString().length.clamp(2, 5);
+    final gutterWidth = gutterDigits * 8.0 + 18.0;
+    final label = language.trim().isEmpty ? 'code' : language.trim();
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: dark ? p.bg : p.popover,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: p.divider),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.surface,
+                border: Border(bottom: BorderSide(color: p.divider)),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
+                child: Row(
+                  spacing: 8,
+                  children: [
+                    Text(
+                      label,
+                      style: FlintText.style(
+                        size: 11.5,
+                        weight: FontWeight.w500,
+                        color: p.fg,
+                        monospace: true,
+                      ),
                     ),
-                  ),
+                    Text(
+                      '$lineCount 行',
+                      style: FlintText.style(
+                        size: 11,
+                        color: p.muted,
+                        monospace: true,
+                      ),
+                    ),
+                    const Spacer(),
+                    _CopyChip(text: cleanCode),
+                  ],
                 ),
-                _CopyChip(text: code),
-              ],
-            ),
-          ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.fromLTRB(12, 2, 12, 12),
-            child: Text.rich(
-              buildHighlightedCodeSpan(
-                code,
-                language: language,
-                dark: Theme.of(context).brightness == Brightness.dark,
-                palette: p,
               ),
             ),
-          ),
-        ],
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SelectionContainer.disabled(
+                    child: Container(
+                      width: gutterWidth,
+                      padding: const EdgeInsets.only(right: 10),
+                      decoration: BoxDecoration(
+                        border: Border(right: BorderSide(color: p.divider)),
+                      ),
+                      child: Text(
+                        [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
+                        textAlign: TextAlign.right,
+                        style: FlintText.code.copyWith(
+                          fontSize: fontSize,
+                          height: 1.55,
+                          color: p.muted.withValues(alpha: 0.65),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Text.rich(
+                        buildHighlightedCodeSpan(
+                          cleanCode,
+                          language: language,
+                          dark: dark,
+                          palette: p,
+                          fontSize: fontSize,
+                          height: 1.55,
+                        ),
+                        softWrap: false,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -162,13 +286,16 @@ class _CopyChipState extends State<_CopyChip> {
 }
 
 class _RichParagraphs extends StatelessWidget {
-  const _RichParagraphs({required this.text});
+  const _RichParagraphs({required this.text, this.compact = false});
   final String text;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final base = FlintText.body.copyWith(color: p.fg);
+    final base = compact
+        ? FlintText.body.copyWith(fontSize: 13, height: 1.5, color: p.fg)
+        : FlintText.body.copyWith(color: p.fg);
     final lines = text.split('\n');
     final widgets = <Widget>[];
     var i = 0;
@@ -196,15 +323,24 @@ class _RichParagraphs extends StatelessWidget {
       final heading = _parseHeading(trimmed);
       if (heading != null) {
         final (level, title) = heading;
-        final size = switch (level) {
-          1 => 18.0,
-          2 => 16.0,
-          3 => 15.0,
-          _ => 14.0,
-        };
+        final size = compact
+            ? switch (level) {
+                1 => 14.5,
+                2 => 13.5,
+                _ => 13.0,
+              }
+            : switch (level) {
+                1 => 18.0,
+                2 => 16.0,
+                3 => 15.0,
+                _ => 14.0,
+              };
         widgets.add(
           Padding(
-            padding: EdgeInsets.only(top: widgets.isEmpty ? 0 : 10, bottom: 4),
+            padding: EdgeInsets.only(
+              top: widgets.isEmpty ? 0 : (compact ? 6 : 10),
+              bottom: compact ? 2 : 4,
+            ),
             child: _inlineText(
               context,
               title,
@@ -404,6 +540,9 @@ Widget _inlineText(
       final end = text.indexOf('`', i + 1);
       if (end > i + 1) {
         flush();
+        final dark = Theme.of(context).brightness == Brightness.dark;
+        // Translucent fill so Flutter's selection highlight painted underneath
+        // remains clearly visible when selecting text across inline code.
         spans.add(
           TextSpan(
             text: ' ${text.substring(i + 1, end)} ',
@@ -411,7 +550,7 @@ Widget _inlineText(
               fontFamily: FlintText.mono,
               fontFamilyFallback: FlintText.monoFallback,
               fontSize: (base.fontSize ?? 14) - 1,
-              backgroundColor: p.surface,
+              backgroundColor: p.fg.withValues(alpha: dark ? 0.11 : 0.07),
             ),
           ),
         );
@@ -539,8 +678,83 @@ List<String> _splitRow(String line) => [
   for (final s in line.substring(1, line.length - 1).split('|')) s.trim(),
 ];
 
-/// Semantic borderless unified diff viewer with horizontal non-wrapping code
-/// lines so narrow inspector panes never break identifiers mid-word.
+enum _DiffRowKind { context, added, removed, hunk, meta }
+
+final class _DiffRow {
+  const _DiffRow({
+    required this.kind,
+    required this.text,
+    this.oldLine,
+    this.newLine,
+  });
+
+  final _DiffRowKind kind;
+  final String text;
+  final int? oldLine;
+  final int? newLine;
+}
+
+List<_DiffRow> _parseDiffRows(String text) {
+  final rawLines = text.split('\n');
+  final filtered = [
+    for (final line in rawLines)
+      if (!line.startsWith('--- ') &&
+          !line.startsWith('+++ ') &&
+          !line.startsWith('diff --git '))
+        line,
+  ];
+  final lines = filtered.any((l) => l.trim().isNotEmpty) ? filtered : rawLines;
+  // Trim single trailing empty element produced by a final newline.
+  final end = lines.length > 1 && lines.last.isEmpty
+      ? lines.length - 1
+      : lines.length;
+  final rows = <_DiffRow>[];
+  int? oldCur;
+  int? newCur;
+  for (var i = 0; i < end; i++) {
+    final line = lines[i];
+    if (line.startsWith('@@')) {
+      final m = _hunkHeaderPattern.firstMatch(line);
+      if (m != null) {
+        oldCur = int.tryParse(m.group(1)!);
+        newCur = int.tryParse(m.group(3)!);
+      }
+      rows.add(_DiffRow(kind: _DiffRowKind.hunk, text: line));
+      continue;
+    }
+    if (line.startsWith('diff --git') ||
+        line.startsWith('--- ') ||
+        line.startsWith('+++ ') ||
+        line.startsWith(r'\ No newline')) {
+      rows.add(_DiffRow(kind: _DiffRowKind.meta, text: line));
+      continue;
+    }
+    if (line.startsWith('+')) {
+      final n = newCur;
+      if (newCur != null) newCur = newCur + 1;
+      rows.add(_DiffRow(kind: _DiffRowKind.added, text: line, newLine: n));
+      continue;
+    }
+    if (line.startsWith('-')) {
+      final o = oldCur;
+      if (oldCur != null) oldCur = oldCur + 1;
+      rows.add(_DiffRow(kind: _DiffRowKind.removed, text: line, oldLine: o));
+      continue;
+    }
+    final o = oldCur;
+    final n = newCur;
+    if (oldCur != null) oldCur = oldCur + 1;
+    if (newCur != null) newCur = newCur + 1;
+    rows.add(
+      _DiffRow(kind: _DiffRowKind.context, text: line, oldLine: o, newLine: n),
+    );
+  }
+  return rows;
+}
+
+/// Semantic unified diff viewer with two-column old/new line numbers, full-row
+/// background highlights (painted behind text so selection stays visible), and
+/// non-wrapping horizontal scrolling.
 class FlintDiffView extends StatelessWidget {
   const FlintDiffView({super.key, required this.text, this.maxHeight = 260});
 
@@ -550,72 +764,139 @@ class FlintDiffView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
     final base = FlintText.code.copyWith(
       fontSize: 12,
       height: 1.5,
       color: p.fg,
     );
-    final rawLines = text.split('\n');
-    final filtered = [
-      for (final line in rawLines)
-        if (!line.startsWith('--- ') &&
-            !line.startsWith('+++ ') &&
-            !line.startsWith('diff --git '))
-          line,
-    ];
-    final lines = filtered.any((l) => l.trim().isNotEmpty)
-        ? filtered
-        : rawLines;
-    final spans = <TextSpan>[
-      for (var i = 0; i < lines.length; i++)
-        TextSpan(
-          text: i + 1 < lines.length ? '${lines[i]}\n' : lines[i],
-          style: _diffLineStyle(lines[i], base, p),
+    final rows = _parseDiffRows(text);
+    var maxNum = 99;
+    for (final row in rows) {
+      if (row.oldLine != null && row.oldLine! > maxNum) maxNum = row.oldLine!;
+      if (row.newLine != null && row.newLine! > maxNum) maxNum = row.newLine!;
+    }
+    final colWidth = maxNum.toString().length * 7.5 + 10.0;
+    final gutterStyle = FlintText.code.copyWith(
+      fontSize: 11,
+      height: 1.5,
+      color: p.muted.withValues(alpha: 0.7),
+    );
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: dark ? p.bg : p.popover,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: p.divider),
         ),
-    ];
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: dark ? p.bg : p.popover,
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: maxHeight),
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(10),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: SelectionArea(
-              child: Text.rich(
-                TextSpan(style: base, children: spans),
-                softWrap: false,
-              ),
-            ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final minWidth = constraints.maxWidth.isFinite
+                  ? constraints.maxWidth
+                  : 0.0;
+              return SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(minWidth: minWidth),
+                    child: IntrinsicWidth(
+                      child: SelectionArea(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (final row in rows)
+                              _buildRow(row, base, gutterStyle, colWidth, p),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
         ),
       ),
     );
   }
 
-  TextStyle? _diffLineStyle(String raw, TextStyle base, FlintPalette p) {
-    if (raw.startsWith('+') && !raw.startsWith('+++')) {
-      return base.copyWith(color: p.diffAddFg, backgroundColor: p.diffAddBg);
-    }
-    if (raw.startsWith('-') && !raw.startsWith('---')) {
-      return base.copyWith(color: p.diffDelFg, backgroundColor: p.diffDelBg);
-    }
-    if (raw.startsWith('@@')) {
-      return base.copyWith(
+  Widget _buildRow(
+    _DiffRow row,
+    TextStyle base,
+    TextStyle gutterStyle,
+    double colWidth,
+    FlintPalette p,
+  ) {
+    final bg = switch (row.kind) {
+      _DiffRowKind.added => p.diffAddBg,
+      _DiffRowKind.removed => p.diffDelBg,
+      _DiffRowKind.hunk => p.diffHunkBg,
+      _DiffRowKind.context || _DiffRowKind.meta => null,
+    };
+    final style = switch (row.kind) {
+      _DiffRowKind.added => base.copyWith(color: p.diffAddFg),
+      _DiffRowKind.removed => base.copyWith(color: p.diffDelFg),
+      _DiffRowKind.hunk => base.copyWith(
         color: p.muted,
-        backgroundColor: p.diffHunkBg,
         fontWeight: FontWeight.w500,
-      );
-    }
-    if (raw.startsWith('diff --git') ||
-        raw.startsWith('--- ') ||
-        raw.startsWith('+++ ')) {
-      return base.copyWith(color: p.muted, fontWeight: FontWeight.w500);
-    }
-    return null;
+      ),
+      _DiffRowKind.meta => base.copyWith(
+        color: p.muted,
+        fontWeight: FontWeight.w500,
+      ),
+      _DiffRowKind.context => base,
+    };
+
+    return DecoratedBox(
+      decoration: bg != null ? BoxDecoration(color: bg) : const BoxDecoration(),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SelectionContainer.disabled(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  width: colWidth,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Text(
+                      row.oldLine?.toString() ?? '',
+                      textAlign: TextAlign.right,
+                      style: gutterStyle,
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: colWidth,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: Text(
+                      row.newLine?.toString() ?? '',
+                      textAlign: TextAlign.right,
+                      style: gutterStyle,
+                    ),
+                  ),
+                ),
+                ColoredBox(
+                  color: p.divider,
+                  child: const SizedBox(width: 1, height: 18),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Text(row.text, softWrap: false, style: style),
+          ),
+        ],
+      ),
+    );
   }
 }

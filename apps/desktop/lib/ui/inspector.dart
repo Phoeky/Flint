@@ -566,10 +566,28 @@ class _ChangesTabState extends State<_ChangesTab> {
                 style: FlintText.style(size: 11, color: p.muted),
               ),
               if (first.undone)
-                Text('已撤销', style: FlintText.style(size: 11, color: p.muted)),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.active,
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    '已撤销',
+                    style: FlintText.style(
+                      size: 10.5,
+                      weight: FontWeight.w500,
+                      color: p.muted,
+                    ),
+                  ),
+                ),
               const Spacer(),
               if (!first.undone)
                 FlintButton(
+                  key: ValueKey('undo-turn-${first.turnId}'),
                   label: '撤销本轮',
                   tonal: true,
                   height: 30,
@@ -577,6 +595,22 @@ class _ChangesTabState extends State<_ChangesTab> {
                   onPressed: widget.session.canUndo
                       ? () => unawaited(
                           widget.session.undoTurn(
+                            first,
+                            widget.session.changesVersion,
+                          ),
+                        )
+                      : null,
+                )
+              else if (first.canRedo == true)
+                FlintButton(
+                  key: ValueKey('redo-turn-${first.turnId}'),
+                  label: '恢复本轮',
+                  tonal: true,
+                  height: 30,
+                  fontSize: 12.5,
+                  onPressed: widget.session.canUndo
+                      ? () => unawaited(
+                          widget.session.redoTurn(
                             first,
                             widget.session.changesVersion,
                           ),
@@ -679,7 +713,7 @@ class _ChangesTabState extends State<_ChangesTab> {
     };
     final external = _externalDiffs[key];
     final body = inline ?? external;
-    final delta = body != null ? countDiffLines(body) : null;
+    final delta = countDiffDelta(file.diff, loadedBody: body);
     final hasMore =
         file.diff.body is HistoryBodyExternal &&
         (_externalOffsets.containsKey(key)
@@ -743,12 +777,17 @@ class _ChangesTabState extends State<_ChangesTab> {
                               parts.name,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: FlintText.style(
-                                size: 12.5,
-                                weight: FontWeight.w500,
-                                color: p.fg,
-                                monospace: true,
-                              ),
+                              style:
+                                  FlintText.style(
+                                    size: 12.5,
+                                    weight: FontWeight.w500,
+                                    color: file.undone ? p.muted : p.fg,
+                                    monospace: true,
+                                  ).copyWith(
+                                    decoration: file.undone
+                                        ? TextDecoration.lineThrough
+                                        : null,
+                                  ),
                             ),
                             if (parts.dir case final dir?)
                               Text(
@@ -1414,11 +1453,14 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                   decoration: BoxDecoration(
                     color: dark ? p.bg : p.popover,
                     borderRadius: BorderRadius.circular(12),
+                    border: widget.preview.isDiff
+                        ? null
+                        : Border.all(color: p.divider),
                   ),
                   child: widget.preview.isDiff
                       ? FlintDiffView(text: text, maxHeight: double.infinity)
                       : SingleChildScrollView(
-                          padding: const EdgeInsets.all(14),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
                           child: Align(
                             alignment: Alignment.topLeft,
                             child: buildFlintCodeBody(
