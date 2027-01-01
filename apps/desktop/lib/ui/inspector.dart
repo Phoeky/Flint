@@ -249,6 +249,8 @@ class _PlanTab extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
           children: [
             FlintPlanCard(
+              key: ObjectKey(live),
+              activity: live,
               steps: steps,
               toolCount: live?.tools.length ?? 0,
               running: live != null && !live.terminal,

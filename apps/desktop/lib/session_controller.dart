@@ -111,6 +111,11 @@ final class TurnActivity extends ChangeNotifier {
   BigInt? _workflowStartedAt;
   BigInt? _workflowCompletedAt;
   final steps = <String, PayloadPlanUpdated>{};
+  final _stepCalls = <String, List<String>>{};
+  String? _pendingDelegation;
+  String? _executorModel;
+  String? get executorModel => _executorModel;
+  List<String> stepCalls(String stepId) => _stepCalls[stepId] ?? const [];
   bool _started = false;
   bool? expandWorkflow;
   bool get workflowExpanded => expandWorkflow ?? !terminal;
@@ -279,6 +284,8 @@ final class TurnActivity extends ChangeNotifier {
         metaRevision.value++;
       case PayloadUsageUpdated(:final usage):
         this.usage[usage.requestId] = usage;
+        // Both routes are fixed for the lifetime of this turn.
+        if (usage.role == ModelRole.executor) _executorModel = usage.model;
         // The primary request can be reserved before a summarizer runs.
         // Context belongs to the latest event, not the last inserted key.
         latestUsage = usage;
@@ -336,6 +343,7 @@ final class TurnActivity extends ChangeNotifier {
         }
         if (payload case PayloadToolStarted(:final tool, :final detail)) {
           _toolNames[callId] = tool;
+          if (tool == 'delegate_task') _pendingDelegation = callId;
           if (detail != null && detail.trim().isNotEmpty) {
             _toolDetails[callId] = detail.trim();
           }
@@ -348,12 +356,21 @@ final class TurnActivity extends ChangeNotifier {
           // status while retaining the external body's metadata.
           tools[callId] = payload;
         } else if (payload case PayloadToolCompleted()) {
+          if (_pendingDelegation == callId) _pendingDelegation = null;
           _toolCompletions[callId] = payload;
           if (timestampMs != null) _toolCompletedAt[callId] = timestampMs;
           if (!_blobRefs.containsKey(callId)) tools[callId] = payload;
         }
         metaRevision.value++;
       case PayloadPlanUpdated():
+        // The coordinator starts one delegation at a time. It may finish the
+        // previous step between ToolStarted and the new Running event.
+        final delegation = _pendingDelegation;
+        if (payload.state == StepState.running && delegation != null) {
+          final calls = _stepCalls.putIfAbsent(payload.stepId, () => []);
+          if (!calls.contains(delegation)) calls.add(delegation);
+          _pendingDelegation = null;
+        }
         steps[payload.stepId] = payload;
         metaRevision.value++;
       case PayloadWorktreeUpdated():

@@ -770,6 +770,8 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
           children: [
             if (live.steps.isNotEmpty)
               FlintPlanCard(
+                key: ObjectKey(live),
+                activity: live,
                 steps: live.steps.values.toList(growable: false),
                 toolCount: live.tools.length,
                 durationLabel: durationLabel,
@@ -1599,9 +1601,11 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
         (inline != null && inline.trim().isNotEmpty) ||
         blob != null ||
         artifact != null;
-    final displayTarget = name == 'delegate_task' && detail != null
-        ? summarizePlanStep(detail).title
-        : _formatToolTarget(name, detail);
+    final displayTarget = switch (name) {
+      'set_plan_outline' => '设置计划总纲',
+      'delegate_task' when detail != null => summarizePlanStep(detail).title,
+      _ => _formatToolTarget(name, detail),
+    };
     final badge = _isFileTool(cat) ? fileTypeBadge(detail) : null;
     final rowIcon = _iconForTool(name, cat);
 
@@ -3417,7 +3421,7 @@ String? _friendlyError(
   }
 
   final single = cleanHeading(trimmed);
-  if (single.length <= 54) {
+  if (single.runes.length <= 80) {
     return (title: single, detail: null);
   }
 
@@ -3439,13 +3443,12 @@ String? _friendlyError(
   return (title: single, detail: single);
 }
 
-/// Compact, collapsible task progress card: single-row progress header with
-/// thin linear progress bar and concise 1-line steps (long steps expand inline
-/// on tap instead of dumping multi-paragraph instructions onto the timeline).
+/// One row per plan step, with the executor's reports available on demand.
 class FlintPlanCard extends StatefulWidget {
   const FlintPlanCard({
     super.key,
     required this.steps,
+    this.activity,
     this.toolCount = 0,
     this.durationLabel,
     this.running = false,
@@ -3453,10 +3456,14 @@ class FlintPlanCard extends StatefulWidget {
   });
 
   final List<PayloadPlanUpdated> steps;
+  final TurnActivity? activity;
   final int toolCount;
   final String? durationLabel;
   final bool running;
   final bool? initiallyExpanded;
+
+  bool get complete =>
+      steps.isNotEmpty && steps.every((s) => s.state == StepState.completed);
 
   @override
   State<FlintPlanCard> createState() => _FlintPlanCardState();
@@ -3468,6 +3475,15 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
   final Set<String> _expandedSteps = {};
 
   @override
+  void didUpdateWidget(FlintPlanCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.complete && widget.complete) {
+      _userExpanded = false;
+      _expandedSteps.clear();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final steps = widget.steps;
@@ -3475,13 +3491,13 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
 
     final done = steps.where((s) => s.state == StepState.completed).length;
     final total = steps.length;
-    final progress = total == 0 ? 0.0 : (done / total).clamp(0.0, 1.0);
+    final progress = done / total;
     final pct = (progress * 100).round();
-    final allDone = done == total && total > 0;
+    final allDone = done == total;
     final active =
         widget.running || steps.any((s) => s.state == StepState.running);
-    final defaultExpanded = widget.initiallyExpanded ?? (active || !allDone);
-    final expanded = _userExpanded ?? defaultExpanded;
+    final expanded =
+        _userExpanded ?? (!allDone && (widget.initiallyExpanded ?? true));
 
     return SelectionContainer.disabled(
       child: DecoratedBox(
@@ -3561,41 +3577,19 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 2),
                       Expanded(
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 96),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(999),
-                              child: SizedBox(
-                                height: 4,
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    ColoredBox(color: p.hover),
-                                    FractionallySizedBox(
-                                      alignment: Alignment.centerLeft,
-                                      widthFactor: progress,
-                                      child: ColoredBox(color: p.fg),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (!expanded && widget.durationLabel != null)
-                        Text(
-                          widget.durationLabel!,
+                        child: Text(
+                          !expanded ? widget.durationLabel ?? '' : '',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.end,
                           style: FlintText.style(
                             size: 11.5,
                             color: p.muted,
                             monospace: true,
                           ),
                         ),
+                      ),
                       Text(
                         '$pct%',
                         style: FlintText.style(
@@ -3639,6 +3633,7 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
                       _PlanStepRow(
                         key: ValueKey('plan-step-${step.stepId}'),
                         step: step,
+                        activity: widget.activity,
                         expanded: _expandedSteps.contains(step.stepId),
                         onToggle: () => setState(() {
                           if (!_expandedSteps.remove(step.stepId)) {
@@ -3687,11 +3682,13 @@ class _PlanStepRow extends StatefulWidget {
   const _PlanStepRow({
     super.key,
     required this.step,
+    required this.activity,
     required this.expanded,
     required this.onToggle,
   });
 
   final PayloadPlanUpdated step;
+  final TurnActivity? activity;
   final bool expanded;
   final VoidCallback onToggle;
 
@@ -3707,7 +3704,8 @@ class _PlanStepRowState extends State<_PlanStepRow> {
     final p = FlintPalette.of(context);
     final step = widget.step;
     final parsed = summarizePlanStep(step.description);
-    final hasDetail = parsed.detail != null;
+    final calls = widget.activity?.stepCalls(step.stepId) ?? const <String>[];
+    final hasDetail = parsed.detail != null || calls.isNotEmpty;
 
     final row = Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
@@ -3738,7 +3736,7 @@ class _PlanStepRowState extends State<_PlanStepRow> {
             StepState.failed => FlintIcon(
               FlintGlyph.close,
               size: 13,
-              color: p.dangerFg,
+              color: p.fg,
             ),
             StepState.pending || StepState.skipped => Container(
               width: 12,
@@ -3757,9 +3755,9 @@ class _PlanStepRowState extends State<_PlanStepRow> {
                 weight: step.state == StepState.running
                     ? FontWeight.w600
                     : FontWeight.w400,
-                color: step.state == StepState.failed
-                    ? p.dangerFg
-                    : step.state == StepState.running
+                color:
+                    step.state == StepState.running ||
+                        step.state == StepState.failed
                     ? p.fg
                     : p.muted,
                 height: 1.35,
@@ -3812,12 +3810,23 @@ class _PlanStepRowState extends State<_PlanStepRow> {
                   vertical: 8,
                 ),
                 child: SelectionArea(
-                  child: Text(
-                    parsed.detail!,
+                  child: DefaultTextStyle(
                     style: FlintText.style(
                       size: 12.5,
                       color: p.muted,
                       height: 1.5,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 6,
+                      children: [
+                        if (parsed.detail case final detail?) Text(detail),
+                        for (final id in calls)
+                          _ExecutionRecord(
+                            activity: widget.activity!,
+                            callId: id,
+                          ),
+                      ],
                     ),
                   ),
                 ),
@@ -3825,6 +3834,53 @@ class _PlanStepRowState extends State<_PlanStepRow> {
             ),
           ),
         ),
+      ],
+    );
+  }
+}
+
+class _ExecutionRecord extends StatelessWidget {
+  const _ExecutionRecord({required this.activity, required this.callId});
+
+  final TurnActivity activity;
+  final String callId;
+
+  // Delegation reports are bounded inline JSON. External bodies stay in the
+  // workflow viewer, where they are fetched only on an explicit request.
+  String? _summary() {
+    final output = activity.toolInlineOutput(callId);
+    if (output == null || !output.startsWith('{')) return output;
+    try {
+      return switch (jsonDecode(output)) {
+        {'summary': final String summary} => summary,
+        _ => null,
+      };
+    } on FormatException {
+      return null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final completion = activity.toolCompletion(callId);
+    final label = [
+      '执行模型',
+      ?activity.executorModel,
+      switch (completion?.success) {
+        true => '完成',
+        false => '失败',
+        null => activity.terminal ? '已停止' : '运行中',
+      },
+      ?_formatDuration(activity.toolDurationMs(callId)),
+    ].join(' · ');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(label, style: TextStyle(color: FlintPalette.of(context).fg)),
+        if (_summary() case final summary?)
+          Text(summary)
+        else if (activity.toolBlob(callId) != null)
+          const Text('完整报告见工作流详情'),
       ],
     );
   }

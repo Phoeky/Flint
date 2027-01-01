@@ -2982,6 +2982,134 @@ void main() {
   );
 
   testWidgets(
+    'FlintPlanCard keeps the outline total and exposes each executor report after one tap',
+    (tester) async {
+      final ctrl = _makeController();
+      addTearDown(ctrl.dispose);
+      ctrl.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: '检查项目',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      var seq = 0;
+      void emit(Payload payload) => ctrl.accept(_evt('s-1', ++seq, payload));
+      const titles = ['检查输入', '核对结果', '复核变更'];
+      void update(int index, StepState state) => emit(
+        PayloadPlanUpdated(
+          stepId: 's$index',
+          description: titles[index],
+          state: state,
+        ),
+      );
+      void delegate(String id) => emit(
+        PayloadToolStarted(tool: 'delegate_task', callId: id, detail: '检查输入'),
+      );
+      void report(String id, String summary) => emit(
+        PayloadToolCompleted(
+          callId: id,
+          success: true,
+          output: InlineText(jsonEncode({'summary': summary})),
+        ),
+      );
+      for (var i = 0; i < titles.length; i++) {
+        update(i, StepState.pending);
+      }
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.dark),
+          home: Scaffold(body: FlintTranscript(session: ctrl)),
+        ),
+      );
+      const duration = Duration(milliseconds: 320);
+      await tester.pump(duration);
+      final card = find.byType(FlintPlanCard);
+      Finder inside(String text) =>
+          find.descendant(of: card, matching: find.text(text));
+      void expectProgress(int count, int percent) {
+        expect(inside('$count/3'), findsOneWidget);
+        expect(inside('$percent%'), findsOneWidget);
+      }
+
+      expectProgress(0, 0);
+      for (final title in titles) {
+        expect(tester.widget<Text>(inside(title)).maxLines, 1);
+      }
+      // A manual re-open during execution must not override final folding.
+      await tester.tap(inside('任务进度'));
+      await tester.pump();
+      await tester.pump(duration);
+      await tester.tap(inside('任务进度'));
+      await tester.pump();
+      await tester.pump(duration);
+      delegate('bad');
+      emit(const PayloadToolCompleted(callId: 'bad', success: false));
+      delegate('first');
+      update(0, StepState.running);
+      emit(
+        const PayloadUsageUpdated(
+          usage: Usage(
+            requestId: 'req',
+            provider: 'local',
+            model: 'worker',
+            role: ModelRole.executor,
+            confidence: Confidence.unknown,
+          ),
+        ),
+      );
+      report('first', '找到输入文件');
+      delegate('retry');
+      update(0, StepState.running);
+      report('retry', '复核输入通过');
+      delegate('second');
+      update(0, StepState.completed);
+      update(1, StepState.running);
+      await tester.pump();
+      expectProgress(1, 33);
+      report('second', '结果一致');
+      delegate('third');
+      update(1, StepState.completed);
+      update(2, StepState.running);
+      await tester.pump();
+      expectProgress(2, 67);
+      report('third', '变更符合预期');
+      update(2, StepState.completed);
+      await tester.pump();
+      await tester.pump(duration);
+      expectProgress(3, 100);
+      expect(inside(titles.first), findsNothing);
+      expect(tester.getSize(card).height, lessThan(50));
+      await tester.tap(inside('3/3'));
+      await tester.pump();
+      await tester.pump(duration);
+      for (final title in titles) {
+        expect(inside(title), findsOneWidget);
+      }
+      emit(const PayloadTaskStateChanged(state: TaskState.completed));
+      await tester.pumpAndSettle();
+      await tester.tap(inside(titles.first));
+      await tester.pumpAndSettle();
+      expect(inside('执行模型 · worker · 完成 · 0ms'), findsNWidgets(2));
+      expect(inside('找到输入文件'), findsOneWidget);
+      expect(inside('复核输入通过'), findsOneWidget);
+      expect(inside('结果一致'), findsNothing);
+      expect(ctrl.head!.stepCalls('s0'), ['first', 'retry']);
+      expect(ctrl.head!.stepCalls('s1'), ['second']);
+      expect(ctrl.head!.stepCalls('s2'), ['third']);
+    },
+  );
+
+  testWidgets(
     'FlintPlanCard summarizes verbose multi-paragraph steps, expands detail on tap, and collapses when complete',
     (tester) async {
       final verbose =
